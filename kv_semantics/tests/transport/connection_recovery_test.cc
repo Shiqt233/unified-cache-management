@@ -39,18 +39,18 @@
 // 断言面：状态迁移、句柄删除恰好一次、计数器清零、窗口标志、三态聚合、
 //         fail-fast、幂等收敛、future 终态。
 
-#include "conn/connection_manager.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
+#include <gtest/gtest.h>
 #include <memory>
 #include <set>
-#include <algorithm>
 #include <thread>
-#include <future>
 #include <vector>
-#include <gtest/gtest.h>
 #include "conn/connection_internal.h"
+#include "conn/connection_manager.h"
 #include "kv_transport.h"
 #include "trans_provider.h"
 
@@ -107,8 +107,8 @@ public:
         }
         handles.clear();
         for (std::uint32_t i = 0; i < qpNum; ++i) {
-            handles.push_back(reinterpret_cast<ConnectionHandle>(
-                static_cast<uintptr_t>(sequence * 100 + i + 1)));
+            handles.push_back(
+                reinterpret_cast<ConnectionHandle>(static_cast<uintptr_t>(sequence * 100 + i + 1)));
         }
         createHandleCount.fetch_add(static_cast<int>(handles.size()));
         return Status::OK();
@@ -132,7 +132,7 @@ public:
         handles.reserve(descs.size());
         for (std::size_t index = 0; index < descs.size(); ++index) {
             handles.push_back(reinterpret_cast<MRHandle>(static_cast<std::uintptr_t>(index) +
-                                                          static_cast<std::uintptr_t>(1)));
+                                                         static_cast<std::uintptr_t>(1)));
         }
         return Status::OK();
     }
@@ -159,8 +159,7 @@ TransportConfig FastRecoveryConfig()
     config.recovery.recoverInitialBackoffMs = 5;
     config.recovery.recoverMaxBackoffMs = 20;
     config.recovery.connectRetryPerRound = 1;  // 每轮 1+1=2 次尝试
-    config.retry.taskTimeoutMs = 20;  // 任务总超时（RetryConfig，排空上界的一部分）
-    config.connection.maxErrorCount = 1;
+    config.retry.taskTimeoutMs = 20;  // 任务总超时（RetryConfig，排空上界的一部分）    config.connection.maxErrorCount = 1;
     return config;
 }
 
@@ -260,11 +259,13 @@ TEST(ConnectionRecoveryTest, RecoveryWindowOpensAndRebuildsWholeGroup)
     // 恢复完成：一次性替换全部新 Channel 对象。
     std::shared_ptr<ConnectionChannel> fresh0;
     std::shared_ptr<ConnectionChannel> fresh1;
-    EXPECT_TRUE(WaitFor([&] {
-        fresh0 = mgr.SelectConnection();
-        fresh1 = mgr.SelectConnection();
-        return fresh0 != nullptr && fresh1 != nullptr;
-    }, 4000));
+    EXPECT_TRUE(WaitFor(
+        [&] {
+            fresh0 = mgr.SelectConnection();
+            fresh1 = mgr.SelectConnection();
+            return fresh0 != nullptr && fresh1 != nullptr;
+        },
+        4000));
     mgr.StopRecoverLoop();
     if (fresh0) { fresh0->ReleaseInflight(); }
     if (fresh1) { fresh1->ReleaseInflight(); }
@@ -306,10 +307,12 @@ TEST(ConnectionRecoveryTest, RecoveryRetriesWithBackoffUntilCreateSucceeds)
     mgr.ReportFailure(ch);
 
     std::shared_ptr<ConnectionChannel> fresh;
-    EXPECT_TRUE(WaitFor([&] {
-        fresh = mgr.SelectConnection();
-        return fresh != nullptr;
-    }, 4000));
+    EXPECT_TRUE(WaitFor(
+        [&] {
+            fresh = mgr.SelectConnection();
+            return fresh != nullptr;
+        },
+        4000));
     mgr.StopRecoverLoop();
     if (fresh) { fresh->ReleaseInflight(); }
 
@@ -337,10 +340,12 @@ TEST(ConnectionRecoveryTest, RecoveryWaitsBoundedForInflightThenForcesTeardown)
     std::shared_ptr<ConnectionChannel> fresh;
     // 有界等待上限 = max(taskTimeoutMs=20, recoverInitialBackoffMs=5) 后强制断链重建，
     // 不死等。
-    EXPECT_TRUE(WaitFor([&] {
-        fresh = mgr.SelectConnection();
-        return fresh != nullptr;
-    }, 4000));
+    EXPECT_TRUE(WaitFor(
+        [&] {
+            fresh = mgr.SelectConnection();
+            return fresh != nullptr;
+        },
+        4000));
     mgr.StopRecoverLoop();
 
     ASSERT_NE(fresh, nullptr);
@@ -658,9 +663,7 @@ TEST(ConnectionUpdateGroupsTest, UpdatingFlagVisibleDuringWindowOnly)
     ScriptedTransProvider provider;
     ConnectionManager mgr(provider, "");
     NodeHealthSnapshot duringUpdate;
-    provider.onCreate = [&mgr, &duringUpdate]() {
-        mgr.GetHealthSnapshot(duringUpdate);
-    };
+    provider.onCreate = [&mgr, &duringUpdate]() { mgr.GetHealthSnapshot(duringUpdate); };
 
     UpdateResult result;
     const auto status = mgr.UpdateGroups({MakeEndpoint("10.0.0.3")}, {}, result);
@@ -851,7 +854,6 @@ TEST(ConnectionConcurrencyTest, ConcurrentSelectReportAndUpdateIsSafe)
     EXPECT_EQ(provider.createHandleCount.load(), provider.deleteCount.load());
 }
 
-
 // ─── 异步 UpdateGroups（RecoverLoop 合并消费） ───
 
 TEST(ConnectionUpdateGroupsAsyncTest, AddPatchCompletesOnWorker)
@@ -951,24 +953,21 @@ TEST(ConnectionUpdateGroupsAsyncTest, SpreadAddsDoNotStarveGroupRecovery)
     ASSERT_TRUE(WaitFor([&] { return provider.createCount.load() > 1; }));
 
     // 2 个 add 分摊在两个 tick：每 tick 之间组恢复 sweep 照常推进。
-    auto future = mgr.UpdateGroupsAsync({MakeEndpoint("10.0.63.2"), MakeEndpoint("10.0.63.3")},
-                                        {});
+    auto future = mgr.UpdateGroupsAsync({MakeEndpoint("10.0.63.2"), MakeEndpoint("10.0.63.3")}, {});
     ASSERT_EQ(future.wait_for(std::chrono::seconds(4)), std::future_status::ready);
     const auto result = future.get();
     ASSERT_TRUE(result.status.ok()) << result.status.message;
     ASSERT_EQ(result.addResults.size(), std::size_t{2});
 
     // 公平性（确定性）：tick(add1) 结束后的 sweep 中恢复轮次已到期
-    //（add1 建链 200ms 远超退避上限 20ms），恢复尝试必然穿插于两次 add 之间。
+    // （add1 建链 200ms 远超退避上限 20ms），恢复尝试必然穿插于两次 add 之间。
     const auto ips = provider.GetCreatedIps();
     auto posAdd1 = std::find(ips.begin(), ips.end(), "10.0.63.2");
     auto posAdd2 = std::find(ips.begin(), ips.end(), "10.0.63.3");
     ASSERT_NE(posAdd1, ips.end());
     ASSERT_NE(posAdd2, ips.end());
-    const auto recoveryBetween =
-        std::find(posAdd1 + 1, posAdd2, "10.0.63.1");
-    EXPECT_NE(recoveryBetween, posAdd2)
-        << "group recovery must interleave between per-tick adds";
+    const auto recoveryBetween = std::find(posAdd1 + 1, posAdd2, "10.0.63.1");
+    EXPECT_NE(recoveryBetween, posAdd2) << "group recovery must interleave between per-tick adds";
 
     mgr.StopRecoverLoop();
 }
@@ -985,8 +984,7 @@ TEST(ConnectionUpdateGroupsAsyncTest, StopRecoverLoopCancelsPendingPatches)
 
     slowCreate.store(true);
     // patch1：2 个 add，第一个 add 的建链内 worker 会睡 500ms。
-    auto first = mgr.UpdateGroupsAsync({MakeEndpoint("10.0.64.1"), MakeEndpoint("10.0.64.2")},
-                                      {});
+    auto first = mgr.UpdateGroupsAsync({MakeEndpoint("10.0.64.1"), MakeEndpoint("10.0.64.2")}, {});
     ASSERT_TRUE(WaitFor([&] { return provider.createCount.load() >= 1; }));
 
     // worker 正在 tick1 内：patch2 只能排队。
@@ -1014,8 +1012,7 @@ TEST(ConnectionUpdateGroupsAsyncTest, UpdatingFlagVisibleAcrossTicks)
     ConnectionManager mgr(provider, "");
     mgr.StartRecoverLoop();
 
-    auto future = mgr.UpdateGroupsAsync({MakeEndpoint("10.0.65.1"), MakeEndpoint("10.0.65.2")},
-                                        {});
+    auto future = mgr.UpdateGroupsAsync({MakeEndpoint("10.0.65.1"), MakeEndpoint("10.0.65.2")}, {});
     // 入队即置位：worker 处理第一个 add（200ms sleep）期间从外部观测。
     NodeHealthSnapshot snapshot;
     mgr.GetHealthSnapshot(snapshot);

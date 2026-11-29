@@ -370,7 +370,7 @@ bool ApplyTransportRetryConfigField(TransportConfig& config, const std::string& 
 }
 
 bool ApplyTransportRecoveryConfigField(TransportConfig& config, const std::string& key,
-                                      const std::string& value)
+                                       const std::string& value)
 {
     if (key == "recovery.connectTimeoutMs" || key == "recovery.connect_timeout_ms") {
         config.recovery.connectTimeoutMs = ParseStrictUint32(value);
@@ -380,8 +380,7 @@ bool ApplyTransportRecoveryConfigField(TransportConfig& config, const std::strin
     } else if (key == "recovery.recoverInitialBackoffMs" ||
                key == "recovery.recover_initial_backoff_ms") {
         config.recovery.recoverInitialBackoffMs = ParseStrictUint32(value);
-    } else if (key == "recovery.recoverMaxBackoffMs" ||
-               key == "recovery.recover_max_backoff_ms") {
+    } else if (key == "recovery.recoverMaxBackoffMs" || key == "recovery.recover_max_backoff_ms") {
         config.recovery.recoverMaxBackoffMs = ParseStrictUint32(value);
     } else if (key == "recovery.recoverCheckIntervalMs" ||
                key == "recovery.recover_check_interval_ms") {
