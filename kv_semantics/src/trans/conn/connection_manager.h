@@ -230,6 +230,7 @@ private:
                                   std::vector<TransProvider::ConnectionHandle>& handles,
                                   ServerKvCapabilities& capabilities);
     Status RemoveGroup(const NodeEndpoint& endpoint, bool& removed);
-    void EraseRecoverState(std::uint32_t groupId);};
+    void EraseRecoverState(std::uint32_t groupId);
+};
 
 }  // namespace kv

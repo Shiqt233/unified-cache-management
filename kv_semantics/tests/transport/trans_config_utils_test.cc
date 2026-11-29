@@ -75,8 +75,7 @@ TEST(TransConfigUtilsTest, StructuredConfigDefaultsMatchDesign)
     ASSERT_TRUE(config.connection.Validate().ok());
     EXPECT_EQ(config.connection.selectionPolicy, SelectionPolicy::ROUND_ROBIN);
     // 统一 X=1：单次连续链路失败即排空。
-    EXPECT_EQ(config.connection.maxErrorCount, std::uint32_t{1});
-}
+    EXPECT_EQ(config.connection.maxErrorCount, std::uint32_t{1});}
 
 // ─── RetryConfig 边界值分析（0..16 与 >0 字段） ───
 
