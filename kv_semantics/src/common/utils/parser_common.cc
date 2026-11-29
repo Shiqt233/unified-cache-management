@@ -334,7 +334,8 @@ Status RecoveryConfig::Validate() const
     }
     if (recoverCheckIntervalMs == 0 || recoverCheckIntervalMs == kInvalidConfigMarker) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "recovery.recover_check_interval_ms must be greater than 0");    }
+                             "recovery.recover_check_interval_ms must be greater than 0");
+    }
     return Status::OK();
 }
 
@@ -361,7 +362,8 @@ bool ApplyTransportRetryConfigField(TransportConfig& config, const std::string& 
     } else if (key == "retry.taskTimeoutMs" || key == "retry.task_timeout_ms") {
         config.retry.taskTimeoutMs = ParseStrictUint64(value);
     } else if (key == "retry.attemptTimeoutMs" || key == "retry.attempt_timeout_ms") {
-        config.retry.attemptTimeoutMs = ParseStrictUint32(value);    } else {
+        config.retry.attemptTimeoutMs = ParseStrictUint32(value);
+    } else {
         return false;
     }
     return true;
@@ -402,7 +404,8 @@ bool ApplyTransportConnectionConfigField(TransportConfig& config, const std::str
         // Keep the legacy mirror field in sync for compatibility consumers.
         if (config.connection.maxErrorCount != kInvalidConfigMarker) {
             config.maxErrorCount = config.connection.maxErrorCount;
-        }    } else {
+        }
+    } else {
         return false;
     }
     return true;

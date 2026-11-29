@@ -159,7 +159,8 @@ TransportConfig FastRecoveryConfig()
     config.recovery.recoverInitialBackoffMs = 5;
     config.recovery.recoverMaxBackoffMs = 20;
     config.recovery.connectRetryPerRound = 1;  // 每轮 1+1=2 次尝试
-    config.retry.taskTimeoutMs = 20;  // 任务总超时（RetryConfig，排空上界的一部分）    config.connection.maxErrorCount = 1;
+    config.retry.taskTimeoutMs =
+        20;  // 任务总超时（RetryConfig，排空上界的一部分）    config.connection.maxErrorCount = 1;
     return config;
 }
 
@@ -729,7 +730,7 @@ TEST(ConnectionSelectionTest, FailoverExcludesAttemptedChannelsByObjectIdentity)
     first->ReleaseInflight();
 
     // 排除 first：跨 Group 优先——不得返回 first 本身，也不得返回同组其它链路
-    //（该组只有 first 一条）。
+    // （该组只有 first 一条）。
     auto second = mgr.SelectConnection({first.get()});
     ASSERT_NE(second, nullptr);
     EXPECT_NE(second.get(), first.get());
@@ -806,7 +807,6 @@ TEST(ConnectionSelectionTest, AcquireChannelRejectsAtPerChannelInflightLimit)
 }
 
 // ─── 并发 DT ───
-
 
 // ─── 并发 DT ───
 

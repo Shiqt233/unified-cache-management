@@ -292,7 +292,8 @@ TEST_F(TransportTaskCompletionTest, ExecutionTimeoutCountsEachSubBatch)
     // 未发超时（总Deadline到期且无在途attempt）：TIMEOUT 终结，
     // 不换链、不记链路失败、不重试。
     EXPECT_EQ(channel->GetErrorCount(), std::uint32_t{0});
-    EXPECT_EQ(channel->GetState(), ChannelState::ACTIVE);    EXPECT_EQ(channel->GetInflightCount(), std::uint32_t{0});
+    EXPECT_EQ(channel->GetState(), ChannelState::ACTIVE);
+    EXPECT_EQ(channel->GetInflightCount(), std::uint32_t{0});
     for (const auto& subBatchContext : *ctx->subBatchContexts) {
         EXPECT_EQ(subBatchContext.state, TransportSubBatchState::COMPLETED);
         EXPECT_EQ(subBatchContext.status.code, StatusCode::TIMEOUT);

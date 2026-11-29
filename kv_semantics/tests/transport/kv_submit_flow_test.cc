@@ -435,7 +435,8 @@ TEST(AsuSubmitFlowTest, SendSubBatchBuffersReportsSendFailures)
     // X 阈值达限排空：释放后 inflight 归零，状态机自动迁移 FAILED。
     EXPECT_EQ(channel0->GetState(), ChannelState::FAILED);
     EXPECT_EQ(subBatchContexts[1].state, TransportSubBatchState::PENDING);
-    EXPECT_EQ(subBatchContexts[1].pendingRetryCategory, RetryCategory::LINK_FAILURE);    g_sendStatuses.clear();
+    EXPECT_EQ(subBatchContexts[1].pendingRetryCategory, RetryCategory::LINK_FAILURE);
+    g_sendStatuses.clear();
 }
 
 TEST_F(AsuSubmitFlowBufferTest, BuildSubBatchSendBuffersUsesHostPinnedDeviceAddresses)

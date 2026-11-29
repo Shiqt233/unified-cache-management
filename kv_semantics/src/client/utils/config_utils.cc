@@ -273,11 +273,13 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                 continue;
             }
             if (ApplyTransportConnectionConfigField(transportConfig, field.first, field.second)) {
-                continue;            }
+                continue;
+            }
             if (field.first == "maxErrorCount" || field.first == "max_error_count") {
                 const auto parsed = static_cast<std::uint32_t>(ParseConfigUint64(field.second));
                 transportConfig.maxErrorCount = parsed;
-                transportConfig.connection.maxErrorCount = parsed;                continue;
+                transportConfig.connection.maxErrorCount = parsed;
+                continue;
             }
             if (field.first == "maxInflightTasks" || field.first == "max_inflight_tasks") {
                 transportConfig.maxInflightTasks =
@@ -289,9 +291,10 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
 
         auto iter = asuInfos.find(transportConfig.nodeId);
         if (iter == asuInfos.end()) {
-            KV_WARN("asu_info.{} not configured for asu_id {} (from asu_ids); "
-                    "transport for this node will have no endpoints",
-                    transportConfig.nodeId, transportConfig.nodeId);
+            KV_WARN(
+                "asu_info.{} not configured for asu_id {} (from asu_ids); "
+                "transport for this node will have no endpoints",
+                transportConfig.nodeId, transportConfig.nodeId);
             continue;
         }
         ApplyAsuInfoToTransportConfig(iter->second, transportConfig);

@@ -93,7 +93,8 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
     if (it != config_.attrs.end()) { localIp = it->second; }
 
     connManager_.reset();
-    connManager_ = std::make_unique<ConnectionManager>(*transProvider_, localIp, config_);    const std::uint32_t qp_num = config_.qpNum;
+    connManager_ = std::make_unique<ConnectionManager>(*transProvider_, localIp, config_);
+    const std::uint32_t qp_num = config_.qpNum;
     KV_DEBUG("AsuTransportImpl::Init endpoints={} qp_num={}", config_.endpoints.size(), qp_num);
     for (const auto& ep : config_.endpoints) {
         auto s = connManager_->AddGroup(ep, qp_num);
