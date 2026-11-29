@@ -24,6 +24,7 @@
 #include "fake_trans_provider.h"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -41,6 +42,7 @@
 #include <utility>
 #include <vector>
 #include "logger.h"
+#include "parser_common.h"
 #include "proto/kv_protocol.h"
 
 namespace kv {
@@ -214,6 +216,167 @@ void PublishCompletion(std::uint32_t* flagBuffer, const std::vector<std::uint32_
     __atomic_store_n(flagBuffer + 3, completion[3], __ATOMIC_RELEASE);
 }
 
+std::string ToFaultLower(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+// 子批级 CQE 状态码：命名或 0x/十进制原始值（未命名原始值用于未知码兜底分支）。
+std::uint16_t ParseCqeStatusValue(const std::string& value)
+{
+    static const std::unordered_map<std::string, std::uint16_t> kNames = {
+        {"internal_error",      0x006},
+        {"write_fault",         0x280},
+        {"read_error",          0x281},
+        {"key_not_exist",       0x701},
+        {"out_of_create_size",  0x712},
+        {"io_timeout",          0x716},
+        {"key_already_existed", 0x723},
+        {"busy",                0x731},
+        {"resource_busy",       0x731},
+        {"invalid_opcode",      0x001},
+        {"invalid_field",       0x002},
+    };
+    const auto name = ToFaultLower(value);
+    if (const auto iter = kNames.find(name); iter != kNames.end()) { return iter->second; }
+    try {
+        return static_cast<std::uint16_t>(std::stoul(value, nullptr, 0));
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+// entry 级 4bit 结果码：命名或原始值，逗号分隔列表按 entry 轮转。
+std::vector<std::uint8_t> ParseEntryCodeList(const std::string& value)
+{
+    std::vector<std::uint8_t> codes;
+    static const std::unordered_map<std::string, std::uint8_t> kNames = {
+        {"ok",               0x0},
+        {"retry_advised",    0x1},
+        {"no_retry_advised", 0x2},
+        {"not_found",        0x3},
+        {"key_not_found",    0x3},
+        {"data_not_exist",   0x4},
+    };
+    for (const auto& item : SplitConfigValue(value, ',')) {
+        const auto name = ToFaultLower(item);
+        if (const auto iter = kNames.find(name); iter != kNames.end()) {
+            codes.push_back(iter->second);
+            continue;
+        }
+        try {
+            codes.push_back(static_cast<std::uint8_t>(std::stoul(item, nullptr, 0)));
+        } catch (const std::exception&) {
+            // 非法项跳过：注入配置错误不阻断后端，其余项仍生效。
+        }
+    }
+    return codes;
+}
+
+void ParseInjectOpFlags(const std::string& value, FakeTransProviderConfig& config)
+{
+    config.injectStore = false;
+    config.injectLoad = false;
+    config.injectDelete = false;
+    config.injectQuery = false;
+    for (const auto& item : SplitConfigValue(value, ',')) {
+        const auto op = ToFaultLower(item);
+        if (op == "all") {
+            config.injectStore = config.injectLoad = config.injectDelete = config.injectQuery =
+                true;
+        } else if (op == "store") {
+            config.injectStore = true;
+        } else if (op == "load") {
+            config.injectLoad = true;
+        } else if (op == "delete") {
+            config.injectDelete = true;
+        } else if (op == "query") {
+            config.injectQuery = true;
+        }
+    }
+}
+
+// 序列注入单项：ok/空/-/none=正常执行；entry 名（ra 等）=entry 级；
+// 其余（CQE 名或 0x/十进制原始码）=子批级。非法项按正常执行处理。
+FaultScriptItem ParseScriptItem(const std::string& item)
+{
+    FaultScriptItem parsed;
+    const auto name = ToFaultLower(item);
+    if (name.empty() || name == "ok" || name == "-" || name == "none" || name == "normal") {
+        parsed.skip = true;
+        return parsed;
+    }
+    static const std::unordered_map<std::string, std::uint8_t> kEntryNames = {
+        {"ra",               0x1},
+        {"retry_advised",    0x1},
+        {"no_retry",         0x2},
+        {"no_retry_advised", 0x2},
+        {"not_found",        0x3},
+        {"key_not_found",    0x3},
+        {"data_not_exist",   0x4},
+    };
+    if (const auto iter = kEntryNames.find(name); iter != kEntryNames.end()) {
+        parsed.isEntry = true;
+        parsed.entryCode = iter->second;
+        return parsed;
+    }
+    parsed.cqeStatus = ParseCqeStatusValue(item);
+    if (parsed.cqeStatus == 0) { parsed.skip = true; }
+    return parsed;
+}
+
+std::string EntryCodesText(const std::vector<std::uint8_t>& codes)
+{
+    std::ostringstream text;
+    for (std::size_t index = 0; index < codes.size(); ++index) {
+        if (index > 0) { text << ','; }
+        text << "0x" << std::hex << static_cast<unsigned>(codes[index]);
+    }
+    return text.str();
+}
+
+std::string ScriptText(const std::vector<FaultScriptItem>& script)
+{
+    std::ostringstream text;
+    for (std::size_t index = 0; index < script.size(); ++index) {
+        if (index > 0) { text << ','; }
+        const auto& item = script[index];
+        if (item.skip) {
+            text << "ok";
+        } else if (item.isEntry) {
+            text << "e:0x" << std::hex << static_cast<unsigned>(item.entryCode);
+        } else {
+            text << "0x" << std::hex << static_cast<unsigned>(item.cqeStatus);
+        }
+    }
+    return text.str();
+}
+
+// cqe_status 配置摘要：显示实际生效的 CQE 状态码（entry 注入自动 0x732）
+std::string CqeStatusText(std::uint16_t status, bool entryInjection)
+{
+    if (entryInjection) { return "0x732(auto)"; }
+    if (status == 0) { return "unused"; }
+    std::ostringstream text;
+    text << "0x" << std::hex << std::setw(3) << std::setfill('0') << status;
+    return text.str();
+}
+
+bool OpEnabled(const FakeTransProviderConfig& config, KvOpcode opcode)
+{
+    switch (opcode) {
+        case KvOpcode::Store:
+        case KvOpcode::BatchStore: return config.injectStore;
+        case KvOpcode::Retrieve:
+        case KvOpcode::BatchRetrieve: return config.injectLoad;
+        case KvOpcode::Delete: return config.injectDelete;
+        case KvOpcode::Exist: return config.injectQuery;
+        default: return false;
+    }
+}
+
 }  // namespace
 
 class FakeTransProvider::WorkerPool {
@@ -326,6 +489,27 @@ FakeTransProviderConfig MakeFakeTransProviderConfig(const TransportConfig& confi
     if (workerIter != config.attrs.end()) {
         fakeConfig.workerThreads = static_cast<std::size_t>(std::stoull(workerIter->second));
     }
+    // ---- 故障注入旋钮（fake_fault.*，缺省全关）----
+    const auto read = [&config](const char* key) {
+        const auto iter = config.attrs.find(key);
+        return iter == config.attrs.end() ? std::string{} : iter->second;
+    };
+    const auto status = read("fake_fault.cqe_status");
+    if (!status.empty()) { fakeConfig.cqeStatus = ParseCqeStatusValue(status); }
+    const auto entryCodes = read("fake_fault.entry_codes");
+    if (!entryCodes.empty()) { fakeConfig.entryCodes = ParseEntryCodeList(entryCodes); }
+    const auto injectCount = read("fake_fault.inject_count");
+    if (!injectCount.empty()) { fakeConfig.injectCount = std::stoll(injectCount); }
+    const auto injectOp = read("fake_fault.inject_op");
+    if (!injectOp.empty()) { ParseInjectOpFlags(injectOp, fakeConfig); }
+    const auto script = read("fake_fault.script");
+    for (const auto& item : SplitConfigValue(script, ',')) {
+        fakeConfig.script.push_back(ParseScriptItem(item));
+    }
+    const auto createSkip = read("fake_fault.create_failure_skip");
+    if (!createSkip.empty()) { fakeConfig.createFailureSkip = std::stoll(createSkip); }
+    const auto createCount = read("fake_fault.create_failure_count");
+    if (!createCount.empty()) { fakeConfig.createFailureCount = std::stoll(createCount); }
     return fakeConfig;
 }
 
@@ -338,7 +522,25 @@ FakeTransProvider::FakeTransProvider(FakeTransProviderConfig config)
             "Fake provider immediate completion is enabled; requests bypass fake-backend "
             "execution and Exist requests report all keys as missing");
     }
+    // 注入配置摘要：仅在配置了任一注入旋钮时输出（不注入时零新增日志）
+    if (config_.cqeStatus != 0 || !config_.entryCodes.empty() || !config_.script.empty() ||
+        config_.createFailureCount > 0) {
+        KV_INFO(
+            "Fake provider fault injection enabled: cqe_status={} entry_codes=[{}] "
+            "inject_count={} script=[{}] create_failure(skip/count)={}/{} "
+            "inject_op(store/load/delete/query)={}/{}/{}/{}",
+            CqeStatusText(config_.cqeStatus, !config_.entryCodes.empty()),
+            EntryCodesText(config_.entryCodes), config_.injectCount, ScriptText(config_.script),
+            config_.createFailureSkip, config_.createFailureCount, config_.injectStore,
+            config_.injectLoad, config_.injectDelete, config_.injectQuery);
+    }
     if (SetupDeviceRuntime().ok()) { trans_ = device_.MakeTrans(); }
+}
+
+bool FakeTransProvider::TakeInjectBudget()
+{
+    if (config_.injectCount < 0) { return true; }
+    return injectedCount_.fetch_add(1, std::memory_order_relaxed) < config_.injectCount;
 }
 
 FakeTransProvider::~FakeTransProvider() = default;
@@ -613,6 +815,85 @@ Status FakeTransProvider::CompleteFakeBackendRequest(const void* sendBuffer, std
     }
 
     const auto* request = reinterpret_cast<const std::uint32_t*>(sendBuffer);
+    const auto opcode = RequestOpcode(request);
+
+    // ---- 故障注入：命中的匹配请求不执行后端，直接合成注入完成 ----
+    // 序列模式（script 非空）优先于标量旋钮：匹配 op 的请求按序取项并循环，
+    // ok 项走正常执行；entry 项仅对 BatchStore / BatchRetrieve 生效（其他 op
+    // 降级为不注入）。标量模式（cqeStatus / entryCodes）受 inject_count 预算
+    // 约束。两种模式均补齐该请求期望的完成长度并整体置零，避免客户端解到
+    // 上一请求的残留结果区。注入全关（缺省）时此分支恒为假，行为与原版一致。
+    bool inject = false;
+    bool injectEntry = false;
+    std::uint16_t injectStatus = 0;
+    std::uint8_t injectEntryCode = 0;
+    std::uint64_t injectSeq = 0;
+    if (!config_.script.empty()) {
+        if (OpEnabled(config_, opcode)) {
+            injectSeq = scriptIndex_.fetch_add(1, std::memory_order_relaxed);
+            const auto& item = config_.script[injectSeq % config_.script.size()];
+            if (!item.skip) {
+                inject = true;
+                injectEntry = item.isEntry;
+                injectEntryCode = item.entryCode;
+                injectStatus = item.cqeStatus;
+                if (injectEntry &&
+                    !(opcode == KvOpcode::BatchStore || opcode == KvOpcode::BatchRetrieve)) {
+                    inject = false;
+                }
+            }
+        }
+    } else {
+        const bool wantsEntry = config_.cqeStatus == 0 && !config_.entryCodes.empty();
+        const bool batchEntryOp =
+            opcode == KvOpcode::BatchStore || opcode == KvOpcode::BatchRetrieve;
+        if ((config_.cqeStatus != 0 || wantsEntry) && OpEnabled(config_, opcode) &&
+            (!wantsEntry || batchEntryOp) && TakeInjectBudget()) {
+            inject = true;
+            injectEntry = wantsEntry;
+            injectStatus = config_.cqeStatus;
+            injectSeq = static_cast<std::uint64_t>(injectedCount_.load(std::memory_order_relaxed));
+        }
+    }
+    if (inject) {
+        const auto batchNumber = static_cast<std::uint16_t>(request[10] & 0xFFFF);
+        const auto resultDwordCount = injectEntry ? (static_cast<std::size_t>(batchNumber) + 7) / 8
+                                                  : CompletionDwordCount(request) - kCqeDwordCount;
+        completion.assign(kCqeDwordCount + resultDwordCount, 0);
+        const auto cid = static_cast<std::uint16_t>(RequestCid(request));
+        if (injectEntry) {
+            PackCqeHeader(completion.data(), cid, kCqeCheckResultBuffer);
+            std::vector<std::uint8_t> results(batchNumber, kBatchEntryOk);
+            if (config_.script.empty()) {
+                for (std::size_t index = 0; index < results.size(); ++index) {
+                    results[index] = config_.entryCodes[index % config_.entryCodes.size()];
+                }
+            } else {
+                for (std::size_t index = 0; index < results.size(); ++index) {
+                    results[index] = injectEntryCode;
+                }
+            }
+            PackResultBuffer4Bit(completion.data() + kCqeDwordCount, results);
+            if (config_.script.empty()) {
+                KV_INFO("Fake provider injected entry codes cid={} opcode={} batch={} codes=[{}]",
+                        cid, static_cast<int>(opcode), batchNumber,
+                        EntryCodesText(config_.entryCodes));
+            } else {
+                KV_INFO(
+                    "Fake provider injected entry codes cid={} opcode={} batch={} "
+                    "codes=[0x{:x}] seq={}",
+                    cid, static_cast<int>(opcode), batchNumber, injectEntryCode, injectSeq);
+            }
+        } else {
+            PackCqeHeader(completion.data(), cid, injectStatus);
+            KV_INFO(
+                "Fake provider injected cqe status cid={} opcode={} status=0x{:03x} "
+                "injected_count={}",
+                cid, static_cast<int>(opcode), injectStatus, injectSeq);
+        }
+        return Status::OK();
+    }
+
     if (config_.completeImmediately) {
         const auto opcode = RequestOpcode(request);
         const auto cqeStatus = opcode == KvOpcode::Exist ? kCqeCheckResultBuffer : kCqeSuccess;
@@ -647,6 +928,19 @@ Status FakeTransProvider::CreateConnection(const std::string&, const std::string
                                            uint32_t qpNum, uint32_t,
                                            std::vector<ConnectionHandle>& handles)
 {
+    // 建链失败注入：跳过前 skip 次（覆盖启动建链），随后 count 次失败——
+    // 驱动恢复循环走"建链失败 backoff×2 下轮重试"路径。缺省 count=0 时零影响。
+    if (config_.createFailureCount > 0) {
+        const auto call = createCalls_.fetch_add(1, std::memory_order_relaxed);
+        const auto skip = static_cast<std::uint64_t>(config_.createFailureSkip);
+        const auto count = static_cast<std::uint64_t>(config_.createFailureCount);
+        if (call >= skip && call < skip + count) {
+            KV_INFO("Fake provider injected connection creation failure call={} skip={} count={}",
+                    call, config_.createFailureSkip, config_.createFailureCount);
+            return Status::Error(StatusCode::CONNECTION_ERROR,
+                                 "fake provider injected connection creation failure");
+        }
+    }
     auto status = SetupDeviceRuntime();
     if (!status.ok()) { return status; }
     handles.clear();

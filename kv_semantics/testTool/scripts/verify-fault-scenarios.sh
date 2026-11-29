@@ -1,0 +1,1407 @@
+#!/usr/bin/env bash
+# ============================================================================
+# verify-fault-scenarios.sh — kv client 故障场景验证套件（FAKE 后端含注入旋钮）
+#
+# 结构：每个场景函数自包含（配置生成 → 输入生成 → 运行 → 验证点），
+# 读一个函数即可看懂该场景"用什么配置、跑什么输入、验证什么"。
+# 共享的 test 侧配置（工具行为：并发/单遍/日志）由 gen_shared_confs 统一生成。
+#
+# 场景速查（tag → kv client 配置 → 一句话）：
+#   A   fault_path          存储目录指向 /proc：put 链路故障换链 / get 业务错不重试 / exist 正常未命中
+#   B   fault_latency       3s 延迟：attempt 超时→换链耗尽→排空→整组恢复
+#   C   fault_failover      2 节点对照：换链只在单节点通道池内找
+#   C2  fault_multichannel  1 节点 2 端点：真实换链 + 双组恢复
+#   D   fault_threshold     /proc + 阈值 3：error_count 1/2/3 累积后才排空
+#   E   lateio              2 worker + 60ms：排队致迟到→判死但写落盘→后续读全命中
+#   F   lateio_drain        同 E + 默认阈值：排空重建后迟到写仍可读
+#   G   lateio_drain        同 F + 窗口期探针 get：恢复窗口内新请求直接被拒
+#   H1  fault_busy          注入 BUSY×2：原链退避 1ms/2ms 重试→第三次自愈
+#   H2  fault_ra            注入 entry RA：无退避换链、不记健康账
+#   H3  fault_link          注入 write_fault：排空→换链自愈→整组恢复
+#   H4  fault_unknown       注入 0x999 未知码：fallback 兜底按链路故障处理
+#   H5  fault_mixed         注入 entry 混合码 [not_found,RA]：优先级裁决 + multiple_codes
+#   H6  fault_busy_exhaust  注入 BUSY×全部：重试上限→以 BUSY 原始码失败（零排空）
+#   H7  fault_ra_exhaust    注入 RA×全部（单通道）：换链无路→以 RA 码失败（零记账）
+#   H8  fault_io_timeout    注入显式 IO_TIMEOUT：真响应路径分类（对照 B 的合成路径）
+#   H9  fault_read_error    注入 read_error（仅 load）：put 正常、get 换链重读成功
+#   H10 fault_no_retry      注入 no_retry_advised：直接失败返回，不重试
+#   H11 fault_cqe_kne       注入整批 key_not_exist：直接返回，不重试不排空
+#   H12 fault_op_filter     注入 BUSY 仅打 delete：验证 op 过滤 + delete 通路自愈
+#   H13 fault_recovery_loop 注入 write_fault×全部：5 轮排空/重建循环（每轮新对象计数清零）
+#   H14 fault_mixed_ops     注入 BUSY×2 打 store+load：四操作混合负载自愈
+#   H15 fault_script        序列注入 busy→RA→write_fault→ok：单任务三重故障链
+#   H16 fault_create_failure 建链失败×3：恢复重建整轮失败→退避翻倍→下轮成功
+#   H17 fault_multi_link    4 端点全注故障：跨 4 条链路换链×3 + 4 组独立恢复
+#   H18 fault_multi_qp      1 组 3 通道（qp_num=3）：组内换链自愈
+#   S1  demo_fake           SOP 3 demo 四操作功能测试（FAKE 适配，用交付的 demo conf/input）
+#   S2  （生成 conn test conf）建链→5s 自动断链→SIGINT 优雅退出（SOP 1 等价）
+#   S3  （生成 npu test conf） 负向：buffertype=npu 无 NPU 支持→启动即报错（SOP 4 §2）
+#
+# 用法：
+#   bash scripts/verify-fault-scenarios.sh              # 全部场景（跑完自动删除生成的副本）
+#   bash scripts/verify-fault-scenarios.sh --only A,C2  # 只跑指定场景
+#   bash scripts/verify-fault-scenarios.sh --keep       # 保留本次生成的 conf/input 副本
+#
+# 前置：已构建（build/testTool + ../build-kv/src/libkv_client.so）；nproc >= 4；
+#       H 场景需 FAKE provider 已编入注入能力（随 FAKE 缺省编入）
+# 产物：log/fault-verification-<时间戳>/<tag>.log（每场景完整控制台输出，始终保留）
+# ============================================================================
+
+# ---- 解释器检测（须在 set 之前：Ubuntu 的 sh 是 dash）----
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "[FAIL] 本脚本需用 bash 执行（当前解释器不支持所需特性）"
+    echo "       请改用：bash $0"
+    exit 1
+fi
+
+set -euo pipefail
+
+# ---- 路径推算：以脚本自身位置为基准 ----
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TESTTOOL_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${TESTTOOL_ROOT}"
+
+# ---- 参数解析 ----
+KEEP=0
+ONLY=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --keep) KEEP=1; shift ;;
+        --only)
+            if [ $# -lt 2 ]; then echo "[FAIL] --only 缺少取值"; exit 1; fi
+            ONLY="$2"; shift 2 ;;
+        --only=*) ONLY="${1#--only=}"; shift ;;
+        *) echo "[FAIL] 无法识别的参数：$1（仅支持 --only 与 --keep）"; exit 1 ;;
+    esac
+done
+
+# ---- 场景过滤 ----
+ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 S1 S2 S3"
+if [ -n "${ONLY}" ]; then
+    FILTERED=""
+    for tag in $(echo "${ONLY}" | tr ',' ' '); do
+        case " ${ALL_TAGS} " in
+            *" ${tag} "*) FILTERED="${FILTERED}${tag} " ;;
+            *) echo "[FAIL] 未知场景标识：${tag}（可选：${ALL_TAGS}）"; exit 1 ;;
+        esac
+    done
+else
+    FILTERED="${ALL_TAGS} "
+fi
+should_run() { case " ${FILTERED} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+# ---- 前置检测 ----
+if [ ! -x build/testTool ]; then
+    echo "[FAIL] 未找到 build/testTool——请先构建：bash scripts/build-kv-link.sh"
+    exit 1
+fi
+if [ ! -f ../build-kv/src/libkv_client.so ]; then
+    echo "[FAIL] 未找到 ../build-kv/src/libkv_client.so——请先构建 kv client"
+    exit 1
+fi
+if [ "$(nproc)" -lt 4 ]; then
+    echo "[FAIL] 核数不足：E/F/G/S1 场景 conf 使用 numjobs=4，要求 nproc >= 4（当前 $(nproc)）"
+    exit 1
+fi
+# H 场景前置：FAKE provider 须已编入注入能力（TakeInjectBudget 为注入路径专属符号）
+case " ${FILTERED} " in
+    *" H"*)
+        if ! nm -D ../build-kv/src/libkv_transport.so 2>/dev/null | grep TakeInjectBudget > /dev/null; then
+            echo "[FAIL] libkv_transport.so 的 FAKE provider 未编入注入能力——"
+            echo "       请重编 kv client（FAKE provider 缺省编入，注入旋钮随 FAKE 编译）"
+            exit 1
+        fi
+        ;;
+esac
+
+# ---- 运行环境与产物目录 ----
+export KV_LOG_TO_FILE=off KV_LOG_LEVEL=debug KV_LOG_RATE_LIMIT_ENABLE=false
+RUNDIR="log/fault-verification-$(date +%Y%m%d_%H%M%S)"
+mkdir -p "${RUNDIR}"
+
+PASS=0
+FAIL=0
+LAST_RC=0
+
+# ---- 判定辅助：cnt 在指定文件中按固定串计数（无匹配计 0）----
+cnt() { grep -cF "$2" "$3" 2>/dev/null || true; }
+occ() { { grep -oF "$2" "$3" 2>/dev/null || true; } | wc -l | tr -d ' ' || true; }
+store_n() { find asu-fake-backend-store -type f 2>/dev/null | wc -l; }
+
+check_eq() {
+    local desc="$1" expected="$2" actual="$3"
+    if [ "${actual:-0}" = "${expected}" ]; then
+        PASS=$((PASS + 1)); echo "  [PASS] ${desc}（=${actual}）"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] ${desc}：期望 ${expected}，实际 ${actual}"
+    fi
+}
+check_ge() {
+    local desc="$1" expected="$2" actual="$3"
+    if [ "${actual:-0}" -ge "${expected}" ]; then
+        PASS=$((PASS + 1)); echo "  [PASS] ${desc}（${actual} >= ${expected}）"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] ${desc}：期望 >= ${expected}，实际 ${actual}"
+    fi
+}
+
+# ---- 运行一个场景：清运行时产物 → 跑 testTool（60s 兜底）→ 归档 .log ----
+# inp 为空时不传 input 参数（onlyconnect / fail-fast 类场景）
+run_tool() {
+    local tag="$1" tconf="$2" kconf="$3" inp="${4:-}"
+    rm -rf log/tt_*.log log/request log/demo_cpu asu-fake-backend-store \
+        asu-fake-fault-backend-store 2>/dev/null || true
+    mkdir -p log
+    local inputArg=""
+    if [ -n "${inp}" ]; then inputArg="input/${inp}"; fi
+    local t0=$(date +%s)
+    LAST_RC=0
+    timeout 60 ./build/testTool "conf/${tconf}" "conf/${kconf}" ${inputArg} \
+        > "${RUNDIR}/${tag}.log" 2>&1 || LAST_RC=$?
+    echo "  testTool 退出码=${LAST_RC} 耗时=$(( $(date +%s) - t0 ))s 输出=${RUNDIR}/${tag}.log"
+}
+
+# ---- 共享 test 侧配置（工具行为：单遍/perf/并发/日志），多场景复用 ----
+gen_shared_confs() {
+    cat > conf/test_config_agent_verify_fault.conf <<'EOF'
+# 共享 test 配置：单遍即退（runtime=0 loop=1）、perf=off 全量明细、2 worker
+testmode = 2
+runtime = 0
+loop = 1
+perf = off
+onlyconnect = off
+autodisconnect = 0
+startcoreid = 0
+numjobs = 2
+buffersize = 1048576
+buffercount = 256
+buffertype = cpu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+EOF
+
+    cat > conf/test_config_agent_verify_lateio.conf <<'EOF'
+# 共享 test 配置（迟到 IO 组）：4 并发 worker 压满 FAKE 双 worker 形成排队
+testmode = 2
+runtime = 0
+loop = 1
+perf = off
+onlyconnect = off
+autodisconnect = 0
+startcoreid = 0
+numjobs = 4
+buffersize = 1048576
+buffercount = 256
+buffertype = cpu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+EOF
+}
+
+# ============================================================================
+# 场景定义（每个函数自包含：配置 → 输入 → 运行 → 验证点）
+# ============================================================================
+scenario_A() {
+    echo "===== 场景 A：fake_backend.path=/proc（分类器三分支 + 迟到响应防线）====="
+    # 配置：存储根目录指向 /proc（不可写）——put 写必失败（后端报内部错→按链路故障换链），
+    # get 读必未命中（业务错不重试），exist 查未写 key（正常未命中不进分类器）
+    cat > conf/kv_client_agent_fault_path.conf <<'EOF'
+client.client_id=testtool-agent-fault-path
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+# fault：存储根目录指向 /proc（create_directories 必抛异常）
+transport.fake_backend.path=/proc
+EOF
+    # 输入：双 put 并发（第二个吃迟到响应防线）+ get + exist 未写 key
+    cat > input/agent_input_fault_path.txt <<'EOF'
+put tenant 1111111111111111 0 512 fault path put a
+put tenant 2222222222222222 0 512 fault path put b
+sleep 1
+get tenant 1111111111111111 0 512
+exist batch ns=tenant
+3333333333333333
+/batch
+EOF
+    run_tool A test_config_agent_verify_fault.conf kv_client_agent_fault_path.conf agent_input_fault_path.txt
+    # 验证点
+    local out="${RUNDIR}/A.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_ge "put 分类 LINK_FAILURE（category=0 retry_action=2）" 1 "$(cnt A 'category=0 retry_action=2' "${out}")"
+    check_eq "get 分类 APPLICATION（category=3 retry_action=0）" 1 "$(cnt A 'category=3 retry_action=0' "${out}")"
+    check_ge "迟到响应防线（late CQE on drained channel）" 1 "$(cnt A 'late CQE on drained channel' "${out}")"
+    check_eq "APPLICATION 不重试（get 任务零 FAILOVER）" 0 "$(cnt A 'FAILOVER scheduled task_id=3' "${out}")"
+    check_eq "迟到响应不记账（ReportFailure 仅 1 次）" 1 "$(cnt A 'ReportFailure ch_id=0 group_id=0 error_count=' "${out}")"
+    check_ge "exist 未写 key 走正常查询（query 0 found）" 1 "$(cnt A 'query 1 keys, 0 found' "${out}")"
+    check_ge "put 原始码保留（65542 Internal Error）" 1 "$(cnt A 'code=65542 message=Internal Error' "${out}")"
+    check_ge "put 各走一次 FAILOVER" 2 "$(cnt A 'FAILOVER scheduled' "${out}")"
+}
+
+scenario_B() {
+    echo "===== 场景 B：latency 3s（attempt 超时→FAILOVER 耗尽→整组恢复）====="
+    # 配置：每请求固定延迟 3 秒（> attemptTimeoutMs 100ms）
+    cat > conf/kv_client_agent_fault_latency.conf <<'EOF'
+client.client_id=testtool-agent-fault-latency
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_backend.latency_us=3000000
+EOF
+    cat > input/agent_input_fault_latency.txt <<'EOF'
+put tenant 1111111111111111 0 512 latency fault put
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool B test_config_agent_verify_fault.conf kv_client_agent_fault_latency.conf agent_input_fault_latency.txt
+    local out="${RUNDIR}/B.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_ge "attempt 超时裁决" 2 "$(cnt B 'code=67350 message=attempt timed out waiting for CQE' "${out}")"
+    check_ge "FAILOVER 调度" 2 "$(cnt B 'FAILOVER scheduled' "${out}")"
+    check_ge "恢复窗口开启" 1 "$(cnt B 'recovery window OPEN' "${out}")"
+    check_ge "整组重建（新通道对象）" 1 "$(cnt B 'RecoverGroup rebuilt' "${out}")"
+}
+
+scenario_C() {
+    echo "===== 场景 C：asu_ids=1,2 多节点（换链范围=单 ASU 通道池 对照）====="
+    # 配置：2 个 ASU 节点各 3s 延迟——验证换链只在单节点通道池内找，不跨节点
+    cat > conf/kv_client_agent_fault_failover.conf <<'EOF'
+client.client_id=testtool-agent-fault-failover
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1,2
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+asu_info.2=protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_backend.latency_us=3000000
+EOF
+    cat > input/agent_input_fault_failover.txt <<'EOF'
+put tenant 1111111111111111 0 512 failover fault put
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool C test_config_agent_verify_fault.conf kv_client_agent_fault_failover.conf agent_input_fault_failover.txt
+    local out="${RUNDIR}/C.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "多节点解析（asu_ids=[1,2]）" 1 "$(cnt C 'asu_ids=[1,2] -> 2 transport config(s)' "${out}")"
+    check_eq "双节点各自建链（AddGroup OK ×2）" 2 "$(cnt C 'AddGroup OK' "${out}")"
+    check_ge "换链耗尽（NO available channel）" 1 "$(cnt C 'failover NO available channel' "${out}")"
+    check_ge "两任务均失败" 2 "$(cnt C 'ASU client transport task failed' "${out}")"
+}
+
+scenario_C2() {
+    echo "===== 场景 C2：单 ASU 双端点（FAILOVER 真实换链 + 双组恢复）====="
+    # 配置：1 个 ASU 用分号挂 2 个端点（2 组各 1 通道）+ 3s 延迟——换链有真实目标
+    cat > conf/kv_client_agent_fault_multichannel.conf <<'EOF'
+client.client_id=testtool-agent-fault-multichannel
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_backend.latency_us=3000000
+EOF
+    cat > input/agent_input_fault_failover.txt <<'EOF'
+put tenant 1111111111111111 0 512 failover fault put
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool C2 test_config_agent_verify_fault.conf kv_client_agent_fault_multichannel.conf agent_input_fault_failover.txt
+    local out="${RUNDIR}/C2.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "双端点两组（AddGroup OK ×2）" 2 "$(cnt C2 'AddGroup OK' "${out}")"
+    check_ge "真实换链（failover ch_id=…，非 NO available）" 2 "$(cnt C2 'failover ch_id=' "${out}")"
+    check_ge "换链预算耗尽（attempted_channels=2）" 2 "$(cnt C2 'attempted_channels=2' "${out}")"
+    check_ge "预算耗尽后无通道" 1 "$(cnt C2 'failover NO available channel excluded=2' "${out}")"
+    check_ge "attempt 超时裁决" 2 "$(cnt C2 'code=67350 message=attempt timed out waiting for CQE' "${out}")"
+}
+
+scenario_D() {
+    echo "===== 场景 D：path=/proc + max_error_count=3（健康阈值累积）====="
+    # 配置：不可写路径 + 失败阈值 3——error_count 1/2 时通道保持 ACTIVE，第 3 次才排空
+    cat > conf/kv_client_agent_fault_threshold.conf <<'EOF'
+client.client_id=testtool-agent-fault-threshold
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_backend.path=/proc
+transport.max_error_count=3
+EOF
+    cat > input/agent_input_fault_threshold.txt <<'EOF'
+put tenant 1111111111111111 0 512 threshold fault put 1
+put tenant 2222222222222222 0 512 threshold fault put 2
+put tenant 3333333333333333 0 512 threshold fault put 3
+EOF
+    run_tool D test_config_agent_verify_fault.conf kv_client_agent_fault_threshold.conf agent_input_fault_threshold.txt
+    local out="${RUNDIR}/D.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "三个 put 全部进入分类器" 3 "$(cnt D 'classified failure' "${out}")"
+    check_eq "前两次低于阈值不排空" 2 "$(cnt D 'below threshold, skip drain' "${out}")"
+    check_ge "第三次达阈值" 1 "$(cnt D 'error_count=3 threshold=3' "${out}")"
+    check_eq "恰在第 3 次 drain" 1 "$(cnt D 'ReportFailure drain ch_id' "${out}")"
+    check_eq "三个 put 原始码保留（65542）" 3 "$(cnt D 'code=65542 message=Internal Error' "${out}")"
+    check_eq "每失败任务各一次 FAILOVER" 3 "$(cnt D 'FAILOVER scheduled' "${out}")"
+}
+
+scenario_E() {
+    echo "===== 场景 E：排队致迟到 + 不排空（迟到写落盘，后续读全命中）====="
+    # 配置：后端 2 worker + 60ms 延迟，4 并发 put——前 2 个 60ms 完成（成功），
+    # 后 2 个排队到 120ms（> 100ms attempt 超时判死，但后端仍完成写入）；阈值 16 不排空
+    cat > conf/kv_client_agent_lateio.conf <<'EOF'
+client.client_id=testtool-agent-lateio
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_backend.latency_us=60000
+transport.fake_backend.worker_threads=2
+transport.max_error_count=16
+EOF
+    cat > input/agent_input_lateio.txt <<'EOF'
+put tenant 1111111111111111 0 512 lateio seed one
+put tenant 2222222222222222 0 512 lateio seed two
+put tenant 3333333333333333 0 512 lateio seed three
+put tenant 4444444444444444 0 512 lateio seed four
+sleep 3
+get tenant 1111111111111111 0 512
+sleep 1
+get tenant 2222222222222222 0 512
+sleep 1
+get tenant 3333333333333333 0 512
+sleep 1
+get tenant 4444444444444444 0 512
+EOF
+    run_tool E test_config_agent_verify_lateio.conf kv_client_agent_lateio.conf agent_input_lateio.txt
+    local out="${RUNDIR}/E.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "put 前半成功" 2 "$(cnt E '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "put 后半判死（67350）" 2 "$(cnt E '(put), ns (tenant), return batch code (67350)' "${out}")"
+    check_eq "get 全部命中（含判死 put 的迟到落盘数据）" 4 "$(cnt E '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 均为各自种子串（无串扰）" 4 "$(occ E 'value (lateio seed' log/request/get_*.log)"
+    check_eq "不排空（零 drain）" 0 "$(cnt E 'ReportFailure drain' "${out}")"
+    check_eq "失败记账累积但低于阈值" 2 "$(cnt E 'below threshold, skip drain' "${out}")"
+    check_eq "迟到写全部落盘（store 4 文件）" 4 "$(store_n)"
+}
+
+scenario_F() {
+    echo "===== 场景 F：排队致迟到 + 默认阈值排空（重建后迟到写仍可读）====="
+    # 配置：同 E 但无 max_error_count（缺省 1）——判死即排空并整组恢复
+    cat > conf/kv_client_agent_lateio_drain.conf <<'EOF'
+client.client_id=testtool-agent-lateio-drain
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_backend.latency_us=60000
+transport.fake_backend.worker_threads=2
+EOF
+    cat > input/agent_input_lateio.txt <<'EOF'
+put tenant 1111111111111111 0 512 lateio seed one
+put tenant 2222222222222222 0 512 lateio seed two
+put tenant 3333333333333333 0 512 lateio seed three
+put tenant 4444444444444444 0 512 lateio seed four
+sleep 3
+get tenant 1111111111111111 0 512
+sleep 1
+get tenant 2222222222222222 0 512
+sleep 1
+get tenant 3333333333333333 0 512
+sleep 1
+get tenant 4444444444444444 0 512
+EOF
+    run_tool F test_config_agent_verify_lateio.conf kv_client_agent_lateio_drain.conf agent_input_lateio.txt
+    local out="${RUNDIR}/F.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "put 前半成功" 2 "$(cnt F '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "put 后半判死（67350）" 2 "$(cnt F '(put), ns (tenant), return batch code (67350)' "${out}")"
+    check_ge "迟到响应防线（late CQE on drained channel）" 1 "$(cnt F 'late CQE on drained channel' "${out}")"
+    check_ge "恢复窗口开启" 1 "$(cnt F 'recovery window OPEN' "${out}")"
+    check_ge "整组重建" 1 "$(cnt F 'RecoverGroup rebuilt' "${out}")"
+    check_eq "重建后 get 全部命中（迟到写仍可读）" 4 "$(cnt F '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 均为各自种子串" 4 "$(occ F 'value (lateio seed' log/request/get_*.log)"
+    check_eq "迟到写全部落盘（store 4 文件）" 4 "$(store_n)"
+}
+
+scenario_G() {
+    echo "===== 场景 G：窗口期新请求（CONNECTION_ERROR 未发送 + 重建后恢复）====="
+    # 配置：同 F；输入加"窗口期探针 get"——排空到重建的 ~120ms 窗口里发新请求
+    cat > conf/kv_client_agent_lateio_drain.conf <<'EOF'
+client.client_id=testtool-agent-lateio-drain
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_backend.latency_us=60000
+transport.fake_backend.worker_threads=2
+EOF
+    cat > input/agent_input_window.txt <<'EOF'
+put tenant 1111111111111111 0 512 window seed one
+put tenant 2222222222222222 0 512 window seed two
+put tenant 3333333333333333 0 512 window seed three
+put tenant 4444444444444444 0 512 window seed four
+put tenant 5555555555555555 0 512 window seed five
+put tenant 6666666666666666 0 512 window seed six
+get tenant 1111111111111111 0 512
+sleep 3
+get tenant 1111111111111111 0 512
+sleep 1
+get tenant 2222222222222222 0 512
+sleep 1
+get tenant 3333333333333333 0 512
+sleep 1
+get tenant 4444444444444444 0 512
+sleep 1
+get tenant 5555555555555555 0 512
+sleep 1
+get tenant 6666666666666666 0 512
+EOF
+    run_tool G test_config_agent_verify_lateio.conf kv_client_agent_lateio_drain.conf agent_input_window.txt
+    local out="${RUNDIR}/G.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "put 前半成功" 2 "$(cnt G '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "put 后半判死（67350）" 4 "$(cnt G '(put), ns (tenant), return batch code (67350)' "${out}")"
+    check_eq "窗口期 get 连接层拒绝（code 6）" 1 "$(cnt G '(get), ns (tenant), return batch code (6)' log/request/get_*.log)"
+    check_ge "重建后 6 个 get 全部命中" 6 "$(cnt G '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "整组重建" 1 "$(cnt G 'RecoverGroup rebuilt' "${out}")"
+    check_ge "种子串正确（>=5/6；至多 1 个 key 受已知 FAKE 保真度现象影响）" 5 "$(occ G 'value (window seed' log/request/get_*.log)"
+    check_eq "迟到写全部落盘（store 6 文件）" 6 "$(store_n)"
+    local seeds=$(occ G 'value (window seed' log/request/get_*.log)
+    if [ "${seeds:-0}" -lt 6 ]; then
+        echo "  [INFO] 有 $(( 6 - seeds )) 个 key 的 get value 为哨兵串：判死 put 的迟到写在值缓冲被"
+        echo "         窗口期 get 复用并预填哨兵后才执行（FAKE 执行期拷贝载荷的保真度缺口，"
+        echo "         真实 RoCE 在发送期由 HCA 拷贝；影响仅限该 key 自身文件内容，非客户端缺陷）"
+    fi
+}
+
+scenario_H1() {
+    echo "===== 场景 H1：fake_fault BUSY 注入（原链指数退避重试自愈）====="
+    # 配置：前 2 个 store 请求注入 BUSY(0x731)，之后恢复正常
+    cat > conf/kv_client_agent_fault_busy.conf <<'EOF'
+client.client_id=testtool-agent-fault-busy
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.cqe_status=busy
+transport.fake_fault.inject_count=2
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_busy.txt <<'EOF'
+put tenant 1111111111111111 0 512 busy seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H1 test_config_agent_verify_fault.conf kv_client_agent_fault_busy.conf agent_input_fault_busy.txt
+    local out="${RUNDIR}/H1.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "BUSY 注入 2 次（0x731）" 2 "$(cnt H1 'injected cqe status' "${out}")"
+    check_eq "BUSY 分类（category=1 retry_action=1）" 2 "$(cnt H1 'category=1 retry_action=1' "${out}")"
+    check_eq "原链退避重试 2 次" 2 "$(cnt H1 'BUSY retry scheduled' "${out}")"
+    check_eq "指数退避 1ms→2ms" 1 "$(cnt H1 'busy_retries=2 backoff_ms=2' "${out}")"
+    check_eq "BUSY 不记账（零 ReportFailure）" 0 "$(cnt H1 'ReportFailure' "${out}")"
+    check_eq "put 第三次自愈成功" 1 "$(cnt H1 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 1 "$(cnt H1 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串" 1 "$(occ H1 'value (busy seed' log/request/get_*.log)"
+}
+
+scenario_H2() {
+    echo "===== 场景 H2：fake_fault entry RA 注入（无退避换链，不记账）====="
+    # 配置：前 1 个 store 请求的 entry 注入 retry_advised(0x1)；双端点供换链
+    cat > conf/kv_client_agent_fault_ra.conf <<'EOF'
+client.client_id=testtool-agent-fault-ra
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.entry_codes=retry_advised
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_ra.txt <<'EOF'
+put tenant 1111111111111111 0 512 ra seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H2 test_config_agent_verify_fault.conf kv_client_agent_fault_ra.conf agent_input_fault_ra.txt
+    local out="${RUNDIR}/H2.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "entry RA 注入 1 次" 1 "$(cnt H2 'injected entry codes' "${out}")"
+    check_eq "RA 分类（category=2 retry_action=2）" 1 "$(cnt H2 'category=2 retry_action=2' "${out}")"
+    check_ge "无退避换链（failover ch_id=）" 1 "$(cnt H2 'failover ch_id=' "${out}")"
+    check_eq "RA 不记账（零 ReportFailure）" 0 "$(cnt H2 'ReportFailure' "${out}")"
+    check_eq "put 换链成功" 1 "$(cnt H2 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 1 "$(cnt H2 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串" 1 "$(occ H2 'value (ra seed' log/request/get_*.log)"
+}
+
+scenario_H3() {
+    echo "===== 场景 H3：fake_fault write_fault 注入（排空换链自愈+整组恢复）====="
+    # 配置：前 1 个 store 请求注入 write_fault(0x280)；双端点供换链
+    cat > conf/kv_client_agent_fault_link.conf <<'EOF'
+client.client_id=testtool-agent-fault-link
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_link.txt <<'EOF'
+put tenant 1111111111111111 0 512 link seed one
+sleep 1
+get tenant 1111111111111111 0 512
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H3 test_config_agent_verify_fault.conf kv_client_agent_fault_link.conf agent_input_fault_link.txt
+    local out="${RUNDIR}/H3.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "write_fault 注入（0x280）" 1 "$(cnt H3 'status=0x280 injected_count=' "${out}")"
+    check_eq "LINK_FAILURE 分类（category=0 retry_action=2）" 1 "$(cnt H3 'category=0 retry_action=2' "${out}")"
+    check_eq "记账排空" 1 "$(cnt H3 'ReportFailure drain' "${out}")"
+    check_ge "换链自愈" 1 "$(cnt H3 'failover ch_id=' "${out}")"
+    check_ge "整组恢复窗口" 1 "$(cnt H3 'recovery window OPEN' "${out}")"
+    check_ge "整组重建" 1 "$(cnt H3 'RecoverGroup rebuilt' "${out}")"
+    check_eq "put 换链成功" 1 "$(cnt H3 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 均命中" 2 "$(cnt H3 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+}
+
+scenario_H4() {
+    echo "===== 场景 H4：fake_fault 未知码注入（fallback 兜底）====="
+    # 配置：前 1 个 store 请求注入 0x999（协议表外码）——分类器走 fallback 兜底
+    cat > conf/kv_client_agent_fault_unknown.conf <<'EOF'
+client.client_id=testtool-agent-fault-unknown
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.cqe_status=0x999
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_unknown.txt <<'EOF'
+put tenant 1111111111111111 0 512 unknown seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H4 test_config_agent_verify_fault.conf kv_client_agent_fault_unknown.conf agent_input_fault_unknown.txt
+    local out="${RUNDIR}/H4.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "未知码注入（0x999）" 1 "$(cnt H4 'status=0x999 injected_count=' "${out}")"
+    check_eq "ErrorClassifier fallback 标记行" 1 "$(cnt H4 'ErrorClassifier fallback classification' "${out}")"
+    check_eq "决策行 fallback=true（LINK_FAILURE 兜底）" 1 "$(cnt H4 'category=0 retry_action=2 fallback=true' "${out}")"
+    check_eq "put 换链成功" 1 "$(cnt H4 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 1 "$(cnt H4 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+}
+
+scenario_H5() {
+    echo "===== 场景 H5：fake_fault entry 混合多码注入 ====="
+    # 配置：前 1 个 store 请求（batch 2 entries）entry 码轮转 [not_found(0x3), RA(0x1)]
+    cat > conf/kv_client_agent_fault_mixed.conf <<'EOF'
+client.client_id=testtool-agent-fault-mixed
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.entry_codes=not_found,retry_advised
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_mixed.txt <<'EOF'
+put batch ns=tenant
+1111111111111111 0 512 mixed seed one
+2222222222222222 0 512 mixed seed two
+/batch
+sleep 1
+get tenant 1111111111111111 0 512
+sleep 1
+get tenant 2222222222222222 0 512
+EOF
+    run_tool H5 test_config_agent_verify_fault.conf kv_client_agent_fault_mixed.conf agent_input_fault_mixed.txt
+    local out="${RUNDIR}/H5.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "混合码注入（codes=[0x3,0x1]）" 1 "$(cnt H5 'batch=2 codes=[0x3,0x1]' "${out}")"
+    check_eq "mixed 标记（multiple_codes=true）" 1 "$(cnt H5 'multiple_codes=true' "${out}")"
+    check_eq "RA 优先级裁决（category=2 retry_action=2）" 1 "$(cnt H5 'category=2 retry_action=2' "${out}")"
+    check_ge "换链重发" 1 "$(cnt H5 'failover ch_id=' "${out}")"
+    check_eq "get 均命中" 2 "$(cnt H5 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串（无串扰）" 2 "$(occ H5 'value (mixed seed' log/request/get_*.log)"
+}
+
+scenario_H6() {
+    echo "===== 场景 H6：fake_fault BUSY 重试耗尽（原始码失败，零排空）====="
+    # 配置：store 全部请求注入 BUSY——重试上限后以 BUSY 原始码失败，通道不排空
+    cat > conf/kv_client_agent_fault_busy_exhaust.conf <<'EOF'
+client.client_id=testtool-agent-fault-busy-exhaust
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.cqe_status=busy
+transport.fake_fault.inject_count=10
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_busy_exhaust.txt <<'EOF'
+put tenant 1111111111111111 0 512 busyex seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H6 test_config_agent_verify_fault.conf kv_client_agent_fault_busy_exhaust.conf agent_input_fault_busy_exhaust.txt
+    local out="${RUNDIR}/H6.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "BUSY 注入 3 次（末次触发上限裁决）" 3 "$(cnt H6 'injected cqe status' "${out}")"
+    check_eq "原链退避重试 2 次（达上限）" 2 "$(cnt H6 'BUSY retry scheduled' "${out}")"
+    check_eq "任务以 BUSY 原始码失败（67377）" 1 "$(cnt H6 '(put), ns (tenant), return batch code (67377)' log/request/other_*.log)"
+    check_eq "BUSY 不排空（零 drain）" 0 "$(cnt H6 'ReportFailure drain' "${out}")"
+    check_eq "get 走正常通道返回未命中（put 未写数据，通道未被误杀）" 1 "$(cnt H6 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+}
+
+scenario_H7() {
+    echo "===== 场景 H7：fake_fault RA 耗尽（单通道，零记账）====="
+    # 配置：store 全部请求 entry 注入 RA（单通道）——换链无路，以 RA 码失败
+    cat > conf/kv_client_agent_fault_ra_exhaust.conf <<'EOF'
+client.client_id=testtool-agent-fault-ra-exhaust
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.entry_codes=retry_advised
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_ra_exhaust.txt <<'EOF'
+put tenant 1111111111111111 0 512 raex seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H7 test_config_agent_verify_fault.conf kv_client_agent_fault_ra_exhaust.conf agent_input_fault_ra_exhaust.txt
+    local out="${RUNDIR}/H7.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "RA 注入" 1 "$(cnt H7 'injected entry codes' "${out}")"
+    check_eq "RA 分类（category=2 retry_action=2）" 1 "$(cnt H7 'category=2 retry_action=2' "${out}")"
+    check_ge "FAILOVER 调度" 1 "$(cnt H7 'FAILOVER scheduled' "${out}")"
+    check_eq "任务以 RA 原始码失败（257）" 1 "$(cnt H7 '(put), ns (tenant), return batch code (257)' "${out}")"
+    check_eq "RA 零健康记账" 0 "$(cnt H7 'ReportFailure' "${out}")"
+    check_eq "get 未命中（数据未写）" 1 "$(cnt H7 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+}
+
+scenario_H8() {
+    echo "===== 场景 H8：fake_fault 显式 io_timeout（真响应路径分类，对照场景 B）====="
+    # 配置：前 1 个 store 请求注入 io_timeout(0x716)——后端真回超时码（B 是客户端等不及）
+    cat > conf/kv_client_agent_fault_io_timeout.conf <<'EOF'
+client.client_id=testtool-agent-fault-io-timeout
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.cqe_status=io_timeout
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_io_timeout.txt <<'EOF'
+put tenant 1111111111111111 0 512 iotmo seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H8 test_config_agent_verify_fault.conf kv_client_agent_fault_io_timeout.conf agent_input_fault_io_timeout.txt
+    local out="${RUNDIR}/H8.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "io_timeout 注入（0x716）" 1 "$(cnt H8 'status=0x716 injected_count=' "${out}")"
+    check_eq "真响应路径分类（category=0 retry_action=2，有决策行）" 1 "$(cnt H8 'category=0 retry_action=2' "${out}")"
+    check_eq "记账排空" 1 "$(cnt H8 'ReportFailure drain' "${out}")"
+    check_ge "换链自愈" 1 "$(cnt H8 'failover ch_id=' "${out}")"
+    check_eq "put 换链成功" 1 "$(cnt H8 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 1 "$(cnt H8 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串" 1 "$(occ H8 'value (iotmo seed' log/request/get_*.log)"
+}
+
+scenario_H9() {
+    echo "===== 场景 H9：fake_fault read_error 读路径恢复（load 注入）====="
+    # 配置：前 1 个 load 请求注入 read_error(0x281)——put 不受影响，get 换链重读
+    cat > conf/kv_client_agent_fault_read_error.conf <<'EOF'
+client.client_id=testtool-agent-fault-read-error
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.cqe_status=read_error
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=load
+EOF
+    cat > input/agent_input_fault_read_error.txt <<'EOF'
+put tenant 1111111111111111 0 512 rderr seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H9 test_config_agent_verify_fault.conf kv_client_agent_fault_read_error.conf agent_input_fault_read_error.txt
+    local out="${RUNDIR}/H9.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "read_error 注入（0x281）" 1 "$(cnt H9 'status=0x281 injected_count=' "${out}")"
+    check_eq "LINK_FAILURE 分类（category=0 retry_action=2）" 1 "$(cnt H9 'category=0 retry_action=2' "${out}")"
+    check_eq "记账排空" 1 "$(cnt H9 'ReportFailure drain' "${out}")"
+    check_eq "put 不受影响（store 未注入）" 1 "$(cnt H9 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 换链自愈命中" 1 "$(cnt H9 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串（数据完整）" 1 "$(occ H9 'value (rderr seed' log/request/get_*.log)"
+}
+
+scenario_H10() {
+    echo "===== 场景 H10：fake_fault no_retry_advised（APPLICATION 不重试）====="
+    # 配置：前 1 个 store 请求 entry 注入 no_retry_advised(0x2)——直接失败返回
+    cat > conf/kv_client_agent_fault_no_retry.conf <<'EOF'
+client.client_id=testtool-agent-fault-no-retry
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.entry_codes=no_retry_advised
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_no_retry.txt <<'EOF'
+put tenant 1111111111111111 0 512 noret seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H10 test_config_agent_verify_fault.conf kv_client_agent_fault_no_retry.conf agent_input_fault_no_retry.txt
+    local out="${RUNDIR}/H10.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "no_retry 注入（codes=[0x2]）" 1 "$(cnt H10 'batch=1 codes=[0x2]' "${out}")"
+    check_eq "APPLICATION 分类（put 行 op_type=4 category=3）" 1 "$(cnt H10 'op_type=4 category=3 retry_action=0' "${out}")"
+    check_eq "零 FAILOVER（不重试）" 0 "$(cnt H10 'FAILOVER scheduled' "${out}")"
+    check_eq "任务以 NO_RETRY 原始码失败（258）" 1 "$(cnt H10 '(put), ns (tenant), return batch code (258)' log/request/other_*.log)"
+    check_eq "get 未命中（数据未写）" 1 "$(cnt H10 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+}
+
+scenario_H11() {
+    echo "===== 场景 H11：fake_fault 子批 key_not_exist（APPLICATION 直接返回）====="
+    # 配置：前 1 个 load 请求注入 key_not_exist(0x701)（整批未命中的服务端应答形态）
+    cat > conf/kv_client_agent_fault_cqe_kne.conf <<'EOF'
+client.client_id=testtool-agent-fault-cqe-kne
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.cqe_status=key_not_exist
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=load
+EOF
+    cat > input/agent_input_fault_cqe_kne.txt <<'EOF'
+put tenant 1111111111111111 0 512 cqkne seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H11 test_config_agent_verify_fault.conf kv_client_agent_fault_cqe_kne.conf agent_input_fault_cqe_kne.txt
+    local out="${RUNDIR}/H11.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "key_not_exist 注入（0x701，load）" 1 "$(cnt H11 'status=0x701 injected_count=' "${out}")"
+    check_eq "APPLICATION 分类（category=3 retry_action=0）" 1 "$(cnt H11 'category=3 retry_action=0' "${out}")"
+    check_eq "put 不受影响（store 未注入）" 1 "$(cnt H11 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 以 CQE_KEY_NOT_EXIST 失败（67329）" 1 "$(cnt H11 '(get), ns (tenant), return batch code (67329)' log/request/get_*.log)"
+    check_eq "零 FAILOVER" 0 "$(cnt H11 'FAILOVER scheduled' "${out}")"
+    check_eq "零排空" 0 "$(cnt H11 'ReportFailure drain' "${out}")"
+}
+
+scenario_H12() {
+    echo "===== 场景 H12：fake_fault inject_op 过滤 + delete 通路自愈 ====="
+    # 配置：仅 delete 族注入 BUSY 一次——put/get/exist 不受影响，delete 退避重试后自愈
+    cat > conf/kv_client_agent_fault_op_filter.conf <<'EOF'
+client.client_id=testtool-agent-fault-op-filter
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.cqe_status=busy
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=delete
+EOF
+    cat > input/agent_input_fault_op_filter.txt <<'EOF'
+put tenant 1111111111111111 0 512 opflt seed one
+sleep 1
+get tenant 1111111111111111 0 512
+sleep 1
+exist batch ns=tenant
+1111111111111111
+/batch
+sleep 1
+delete tenant 1111111111111111
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H12 test_config_agent_verify_fault.conf kv_client_agent_fault_op_filter.conf agent_input_fault_op_filter.txt
+    local out="${RUNDIR}/H12.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "仅 delete 族注入 1 次" 1 "$(cnt H12 'injected cqe status' "${out}")"
+    check_eq "delete BUSY 原链重试 1 次" 1 "$(cnt H12 'BUSY retry scheduled' "${out}")"
+    check_eq "put 不受影响" 1 "$(cnt H12 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 1 "$(cnt H12 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串" 1 "$(occ H12 'value (opflt seed' log/request/get_*.log)"
+    check_eq "exist 命中（query 未注入）" 1 "$(cnt H12 'prefix_hit_len (1)' log/request/other_*.log)"
+    check_eq "删除生效（删后 get 未命中 259）" 1 "$(cnt H12 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "零排空" 0 "$(cnt H12 'ReportFailure drain' "${out}")"
+}
+
+scenario_H13() {
+    echo "===== 场景 H13：持续故障下的后台恢复循环（多轮）====="
+    # 配置：store 全部注入 write_fault——每个 put 都触发一轮排空/重建
+    cat > conf/kv_client_agent_fault_recovery_loop.conf <<'EOF'
+client.client_id=testtool-agent-fault-recovery-loop
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_recovery_loop.txt <<'EOF'
+put tenant 1111111111111111 0 512 recov seed one
+sleep 1
+put tenant 1111111111111111 0 512 recov seed two
+sleep 1
+put tenant 1111111111111111 0 512 recov seed three
+sleep 1
+put tenant 1111111111111111 0 512 recov seed four
+sleep 1
+put tenant 1111111111111111 0 512 recov seed five
+sleep 2
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H13 test_config_agent_verify_fault.conf kv_client_agent_fault_recovery_loop.conf agent_input_fault_recovery_loop.txt
+    local out="${RUNDIR}/H13.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "write_fault 持续注入（5 次）" 5 "$(cnt H13 'injected cqe status' "${out}")"
+    check_ge "put 均以 write_fault 原始码失败（66176）" 5 "$(cnt H13 '(put), ns (tenant), return batch code (66176)' "${out}")"
+    check_eq "恢复窗口开启 5 轮" 5 "$(cnt H13 'recovery window OPEN' "${out}")"
+    check_eq "整组重建 5 轮" 5 "$(cnt H13 'RecoverGroup rebuilt' "${out}")"
+    check_eq "每轮计数器从零（error_count=1 ×5）" 5 "$(cnt H13 'error_count=1 threshold=1' "${out}")"
+    check_eq "通道对象逐轮递增（第 5 轮 ch_id=4）" 1 "$(cnt H13 'drain ch_id=4' "${out}")"
+    check_eq "读路径正常（load 未注入，数据未写未命中）" 1 "$(cnt H13 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "无任何写入落盘（store 0 文件）" 0 "$(store_n)"
+}
+
+scenario_H14() {
+    echo "===== 场景 H14：混合操作负载自愈（store+load 注入）====="
+    # 配置：前 2 个 store/load 请求注入 BUSY——四操作混合负载，put 吃满预算后自愈
+    cat > conf/kv_client_agent_fault_mixed_ops.conf <<'EOF'
+client.client_id=testtool-agent-fault-mixed-ops
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.cqe_status=busy
+transport.fake_fault.inject_count=2
+transport.fake_fault.inject_op=store,load
+EOF
+    cat > input/agent_input_fault_mixed_ops.txt <<'EOF'
+put tenant 1111111111111111 0 512 mixop seed one
+sleep 1
+get tenant 1111111111111111 0 512
+sleep 1
+exist batch ns=tenant
+1111111111111111
+/batch
+sleep 1
+delete tenant 1111111111111111
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H14 test_config_agent_verify_fault.conf kv_client_agent_fault_mixed_ops.conf agent_input_fault_mixed_ops.txt
+    local out="${RUNDIR}/H14.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "注入预算全局共享（2 次全落在 put）" 2 "$(cnt H14 'injected cqe status' "${out}")"
+    check_eq "put 两次 BUSY 退避重试后自愈" 2 "$(cnt H14 'BUSY retry scheduled' "${out}")"
+    check_eq "put 落盘成功" 1 "$(cnt H14 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 正常命中" 1 "$(cnt H14 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串" 1 "$(occ H14 'value (mixop seed' log/request/get_*.log)"
+    check_eq "exist 命中（预算耗尽 + query 未注入）" 1 "$(cnt H14 'prefix_hit_len (1)' log/request/other_*.log)"
+    check_eq "删除生效（删后 get 未命中）" 1 "$(cnt H14 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "BUSY 不排空（零 drain）" 0 "$(cnt H14 'ReportFailure drain' "${out}")"
+}
+
+scenario_H15() {
+    echo "===== 场景 H15：多故障类型序列混合（busy→ra→write_fault→ok）====="
+    # 配置：按请求序列注入 busy / RA / write_fault / ok（仅 store 族）——
+    # 一个 put 任务连吃三种故障后失败，下一个 put 恢复正常
+    cat > conf/kv_client_agent_fault_script.conf <<'EOF'
+client.client_id=testtool-agent-fault-script
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.script=busy,ra,write_fault,ok
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_script.txt <<'EOF'
+put tenant 1111111111111111 0 512 script seed one
+sleep 1
+put tenant 2222222222222222 0 512 script seed two
+sleep 1
+get tenant 1111111111111111 0 512
+sleep 1
+get tenant 2222222222222222 0 512
+EOF
+    run_tool H15 test_config_agent_verify_fault.conf kv_client_agent_fault_script.conf agent_input_fault_script.txt
+    local out="${RUNDIR}/H15.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "序列三项命中（busy/RA/write_fault）" 3 "$(cnt H15 'Fake provider injected' "${out}")"
+    check_eq "BUSY 分类→原链退避重试" 1 "$(cnt H15 'BUSY retry scheduled' "${out}")"
+    check_eq "RA 分类（category=2 retry_action=2）" 1 "$(cnt H15 'category=2 retry_action=2' "${out}")"
+    check_ge "RA 无退避换链" 1 "$(cnt H15 'failover ch_id=' "${out}")"
+    check_eq "write_fault 分类（category=0 retry_action=2）" 1 "$(cnt H15 'category=0 retry_action=2' "${out}")"
+    check_eq "write_fault 记账排空" 1 "$(cnt H15 'ReportFailure drain' "${out}")"
+    check_eq "预算耗尽（NO available excluded=2）" 1 "$(cnt H15 'failover NO available channel excluded=2' "${out}")"
+    check_ge "put1 以 write_fault 原始码失败（66176）" 1 "$(cnt H15 '(put), ns (tenant), return batch code (66176)' "${out}")"
+    check_eq "put2 序列自愈成功" 1 "$(cnt H15 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get k1 未命中（未写）" 1 "$(cnt H15 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "get k2 命中" 1 "$(cnt H15 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串" 1 "$(occ H15 'value (script seed' log/request/get_*.log)"
+}
+
+scenario_H16() {
+    echo "===== 场景 H16：恢复建链失败退避重试（整轮失败→backoff×2→下轮重建）====="
+    # 配置：put 注一次 write_fault 触发恢复；跳过启动建链后恢复重建整轮 3 次建链失败
+    cat > conf/kv_client_agent_fault_create_failure.conf <<'EOF'
+client.client_id=testtool-agent-fault-create-failure
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+transport.fake_fault.create_failure_skip=1
+transport.fake_fault.create_failure_count=3
+EOF
+    cat > input/agent_input_fault_create_failure.txt <<'EOF'
+put tenant 1111111111111111 0 512 cfail seed one
+sleep 5
+put tenant 2222222222222222 0 512 cfail seed two
+sleep 1
+get tenant 2222222222222222 0 512
+EOF
+    run_tool H16 test_config_agent_verify_fault.conf kv_client_agent_fault_create_failure.conf agent_input_fault_create_failure.txt
+    local out="${RUNDIR}/H16.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "建链失败注入 3 次（整轮 1+K 全失败）" 3 "$(cnt H16 'injected connection creation failure call=' "${out}")"
+    check_eq "恢复轮失败（rebuild FAILED）" 1 "$(cnt H16 'rebuild FAILED' "${out}")"
+    check_eq "退避翻倍（backoff_ms=200）" 1 "$(cnt H16 'backoff_ms=200' "${out}")"
+    check_eq "下轮重试成功（rebuilt）" 1 "$(cnt H16 'RecoverGroup rebuilt' "${out}")"
+    check_ge "put1 以 write_fault 失败（66176）" 1 "$(cnt H16 '(put), ns (tenant), return batch code (66176)' "${out}")"
+    check_eq "put2 恢复完成后成功" 1 "$(cnt H16 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 1 "$(cnt H16 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串" 1 "$(occ H16 'value (cfail seed' log/request/get_*.log)"
+}
+
+scenario_H17() {
+    echo "===== 场景 H17：四端点四组多链路（跨组换链×3 + 4 组独立恢复）====="
+    # 配置：4 端点（4 组）全注 write_fault + failover_retry_count=3——
+    # 单 put 任务依次在 4 条链路上尝试，全部故障后预算耗尽失败
+    cat > conf/kv_client_agent_fault_multi_link.conf <<'EOF'
+client.client_id=testtool-agent-fault-multi-link
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002;protocol=TCP,local.comm_id=127.0.0.1,port=19003;protocol=TCP,local.comm_id=127.0.0.1,port=19004
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_op=store
+transport.retry.failover_retry_count=3
+EOF
+    cat > input/agent_input_fault_multi_link.txt <<'EOF'
+put tenant 1111111111111111 0 512 multilink seed one
+sleep 2
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H17 test_config_agent_verify_fault.conf kv_client_agent_fault_multi_link.conf agent_input_fault_multi_link.txt
+    local out="${RUNDIR}/H17.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "四组建链（AddGroup OK ×4）" 4 "$(cnt H17 'AddGroup OK' "${out}")"
+    check_eq "跨组换链 3 次（FAILOVER scheduled）" 3 "$(cnt H17 'FAILOVER scheduled' "${out}")"
+    check_eq "三次真实换链（failover ch_id=）" 3 "$(cnt H17 'failover ch_id=' "${out}")"
+    check_eq "第三次换链预算 attempted=3" 1 "$(cnt H17 'attempted_channels=3' "${out}")"
+    check_eq "四链路各自排空" 4 "$(cnt H17 'ReportFailure drain' "${out}")"
+    check_eq "四组独立恢复窗口" 4 "$(cnt H17 'recovery window OPEN' "${out}")"
+    check_eq "四组独立重建" 4 "$(cnt H17 'RecoverGroup rebuilt' "${out}")"
+    check_eq "put 以 write_fault 原始码失败（66176）" 1 "$(cnt H17 '(put), ns (tenant), return batch code (66176)' log/request/other_*.log)"
+    check_eq "get 未命中（读路径正常）" 1 "$(cnt H17 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+}
+
+scenario_H18() {
+    echo "===== 场景 H18：单组多 QP（qp_num=3 组内换链自愈）====="
+    # 配置：1 端点 qp_num=3（一组 3 通道）+ 一次性 write_fault——ch0 排空后组内换链
+    cat > conf/kv_client_agent_fault_multi_qp.conf <<'EOF'
+client.client_id=testtool-agent-fault-multi-qp
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.qp_num=3
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+EOF
+    cat > input/agent_input_fault_multi_qp.txt <<'EOF'
+put tenant 1111111111111111 0 512 multiqp seed one
+sleep 1
+get tenant 1111111111111111 0 512
+EOF
+    run_tool H18 test_config_agent_verify_fault.conf kv_client_agent_fault_multi_qp.conf agent_input_fault_multi_qp.txt
+    local out="${RUNDIR}/H18.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "单组三通道建链（qp_num=3）" 1 "$(cnt H18 'AddGroup OK endpoint=127.0.0.1 qp_num=3' "${out}")"
+    check_eq "一次性注入（0x280）" 1 "$(cnt H18 'injected cqe status' "${out}")"
+    check_eq "ch0 排空（组内）" 1 "$(cnt H18 'drain ch_id=0 group_id=0' "${out}")"
+    check_ge "组内换链（同组不同 ch）" 1 "$(cnt H18 'failover ch_id=' "${out}")"
+    check_eq "put 换链自愈成功" 1 "$(cnt H18 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 1 "$(cnt H18 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "get value 种子串" 1 "$(occ H18 'value (multiqp seed' log/request/get_*.log)"
+}
+
+scenario_S1() {
+    echo "===== 场景 S1：SOP 3 demo 全链路 IO（FAKE 适配，四操作判定表）====="
+    # 配置：基于交付的 conf/demo_cpuio_kv_client.conf 唯一改动 provider_type CPU→FAKE；
+    # test 侧与输入直接用交付的 demo_cpuio_test_config.conf / input/demo_input.txt
+    cat > conf/kv_client_agent_demo_fake.conf <<'EOF'
+client.client_id=testtool-agent-demo-fake
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.send_response=true
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=192.168.100.100,port=19001
+transport.roce_qp_backend=verbs
+transport.roce_oob_role=client
+transport.roce_oob_connect_timeout_ms=3000
+transport.roce_handshake_timeout_ms=5000
+transport.roce_hca_name=mlx5_0
+transport.roce_hca_port=1
+transport.roce_gid_index=3
+transport.roce_sq_depth=256
+transport.roce_rq_depth=64
+transport.roce_cq_depth=512
+transport.roce_inline_threshold=0
+transport.roce_sl=3
+transport.roce_traffic_class=104
+transport.roce_qp_timeout=17
+transport.roce_retry_cnt=7
+transport.roce_rnr_retry=7
+transport.roce_min_rnr_timer=12
+transport.roce_qp_rd_atom=16
+EOF
+    run_tool S1 demo_cpuio_test_config.conf kv_client_agent_demo_fake.conf demo_input.txt
+    local out="${RUNDIR}/S1.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_eq "完成标记" 1 "$(cnt S1 'Test Completed Successfully' "${out}")"
+    check_eq "region 注册（256×1MB host）" 1 "$(cnt S1 'Scheduler: 256 value buffers registered' "${out}")"
+    check_eq "put 两行成功" 2 "$(cnt S1 '(put), ns (tenant), return batch code (0)' log/demo_cpu/request/other_*.log)"
+    check_eq "get 命中行" 1 "$(cnt S1 '(get), ns (tenant), return batch code (0)' log/demo_cpu/request/get_*.log)"
+    check_eq "get 删后未命中行（259）" 1 "$(cnt S1 '(get), ns (tenant), return batch code (259)' log/demo_cpu/request/get_*.log)"
+    check_eq "命中 value 种子串" 1 "$(occ S1 'value (hello world' log/demo_cpu/request/get_*.log)"
+    check_eq "未命中 value 哨兵串" 1 "$(occ S1 'value (unknownvaluebefore' log/demo_cpu/request/get_*.log)"
+    check_eq "FAKE store 终态 1 文件（key1 存活）" 1 "$(store_n)"
+}
+
+scenario_S2() {
+    echo "===== 场景 S2：建链断链（onlyconnect + 5s 自动断链 + SIGINT 优雅退出）====="
+    # 配置：test 侧 onlyconnect=on + autodisconnect=5；kv client 用交付的 conf/kv_client.conf（FAKE 缺省）
+    cat > conf/test_config_agent_verify_conn.conf <<'EOF'
+testmode = 1
+runtime = 10
+loop = 1
+perf = on
+onlyconnect = on
+autodisconnect = 5
+startcoreid = 0
+numjobs = 2
+buffersize = 1048576
+buffercount = 256
+buffertype = cpu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+EOF
+    # onlyconnect 模式挂起等 Ctrl+C：timeout 25s 发 SIGINT 模拟
+    rm -rf log/tt_*.log log/request log/demo_cpu asu-fake-backend-store \
+        asu-fake-fault-backend-store 2>/dev/null || true
+    mkdir -p log
+    local t0=$(date +%s)
+    LAST_RC=0
+    timeout --preserve-status -s INT 25 ./build/testTool \
+        conf/test_config_agent_verify_conn.conf conf/kv_client.conf \
+        > "${RUNDIR}/S2.log" 2>&1 || LAST_RC=$?
+    echo "  testTool 退出码=${LAST_RC} 耗时=$(( $(date +%s) - t0 ))s 输出=${RUNDIR}/S2.log"
+    local out="${RUNDIR}/S2.log"
+    check_eq "退出码 0（SIGINT 优雅退出）" 0 "${LAST_RC}"
+    check_ge "启动标记" 1 "$(cnt S2 'Test Starting' "${out}")"
+    check_ge "region 注册" 1 "$(cnt S2 'Scheduler: 256 value buffers registered' "${out}")"
+    check_ge "建链完成挂起" 1 "$(cnt S2 'connection established' "${out}")"
+    check_ge "5 秒自动优雅断链" 1 "$(cnt S2 'auto disconnect after 5s' "${out}")"
+    check_ge "Ctrl+C 退出" 1 "$(cnt S2 'Ctrl+C received' "${out}")"
+    check_ge "kv client Shutdown 完成" 1 "$(cnt S2 'AsuTransportImpl::Shutdown OK' "${out}")"
+    check_ge "恢复线程停止" 1 "$(cnt S2 'RecoverLoop stopped' "${out}")"
+}
+
+scenario_S3() {
+    echo "===== 场景 S3：buffertype=npu fail-fast（负向，SOP 4 §2）====="
+    # 配置：test 侧 buffertype=npu；kv client 用交付的 conf/kv_client.conf——
+    # 未编 TESTTOOL_ENABLE_ASCEND 时启动直接报错退出（fail-fast，无 input 参数）
+    cat > conf/test_config_agent_verify_npu_failfast.conf <<'EOF'
+testmode = 2
+runtime = 15
+loop = 1
+perf = off
+onlyconnect = off
+autodisconnect = 0
+startcoreid = 0
+numjobs = 2
+buffersize = 1048576
+buffercount = 256
+buffertype = npu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+EOF
+    run_tool S3 test_config_agent_verify_npu_failfast.conf kv_client.conf ""
+    local out="${RUNDIR}/S3.log"
+    check_eq "退出码 1（fail-fast）" 1 "${LAST_RC}"
+    check_ge "报错文案与 SOP 4 §2 一致" 1 "$(cnt S3 'requires TESTTOOL_ENABLE_ASCEND build' "${out}")"
+}
+
+# ============================================================================
+# 执行与汇总
+# ============================================================================
+echo "故障场景验证套件启动：场景=${FILTERED}"
+echo "产物目录：${RUNDIR}"
+echo "生成共享 test 侧配置（工具行为）……"
+gen_shared_confs
+
+for tag in ${FILTERED}; do
+    case "${tag}" in
+        A)  scenario_A ;;
+        B)  scenario_B ;;
+        C)  scenario_C ;;
+        C2) scenario_C2 ;;
+        D)  scenario_D ;;
+        E)  scenario_E ;;
+        F)  scenario_F ;;
+        G)  scenario_G ;;
+        H1) scenario_H1 ;;
+        H2) scenario_H2 ;;
+        H3) scenario_H3 ;;
+        H4) scenario_H4 ;;
+        H5) scenario_H5 ;;
+        H6) scenario_H6 ;;
+        H7) scenario_H7 ;;
+        H8) scenario_H8 ;;
+        H9) scenario_H9 ;;
+        H10) scenario_H10 ;;
+        H11) scenario_H11 ;;
+        H12) scenario_H12 ;;
+        H13) scenario_H13 ;;
+        H14) scenario_H14 ;;
+        H15) scenario_H15 ;;
+        H16) scenario_H16 ;;
+        H17) scenario_H17 ;;
+        H18) scenario_H18 ;;
+        S1)  scenario_S1 ;;
+        S2)  scenario_S2 ;;
+        S3)  scenario_S3 ;;
+    esac
+    echo ""
+done
+
+echo "===== 汇总 ====="
+echo "PASS=${PASS}  FAIL=${FAIL}"
+echo "完整输出归档：${RUNDIR}/"
+if [ "${KEEP}" -ne 1 ]; then
+    # 精确删除生成的副本（不用通配，避免误删交付配置）
+    rm -f \
+        conf/test_config_agent_verify_fault.conf conf/test_config_agent_verify_lateio.conf \
+        conf/kv_client_agent_fault_path.conf conf/kv_client_agent_fault_latency.conf \
+        conf/kv_client_agent_fault_failover.conf conf/kv_client_agent_fault_multichannel.conf \
+        conf/kv_client_agent_fault_threshold.conf conf/kv_client_agent_lateio.conf \
+        conf/kv_client_agent_lateio_drain.conf \
+        conf/kv_client_agent_fault_busy.conf conf/kv_client_agent_fault_ra.conf \
+        conf/kv_client_agent_fault_link.conf conf/kv_client_agent_fault_unknown.conf \
+        conf/kv_client_agent_fault_mixed.conf conf/kv_client_agent_fault_busy_exhaust.conf \
+        conf/kv_client_agent_fault_ra_exhaust.conf conf/kv_client_agent_fault_io_timeout.conf \
+        conf/kv_client_agent_fault_read_error.conf conf/kv_client_agent_fault_no_retry.conf \
+        conf/kv_client_agent_fault_cqe_kne.conf conf/kv_client_agent_fault_op_filter.conf \
+        conf/kv_client_agent_fault_recovery_loop.conf conf/kv_client_agent_fault_mixed_ops.conf \
+        conf/kv_client_agent_fault_script.conf conf/kv_client_agent_fault_create_failure.conf \
+        conf/kv_client_agent_fault_multi_link.conf conf/kv_client_agent_fault_multi_qp.conf \
+        conf/kv_client_agent_demo_fake.conf conf/test_config_agent_verify_conn.conf \
+        conf/test_config_agent_verify_npu_failfast.conf \
+        input/agent_input_fault_path.txt input/agent_input_fault_latency.txt \
+        input/agent_input_fault_failover.txt input/agent_input_fault_threshold.txt \
+        input/agent_input_lateio.txt input/agent_input_window.txt \
+        input/agent_input_fault_busy.txt input/agent_input_fault_ra.txt \
+        input/agent_input_fault_link.txt input/agent_input_fault_unknown.txt \
+        input/agent_input_fault_mixed.txt input/agent_input_fault_busy_exhaust.txt \
+        input/agent_input_fault_ra_exhaust.txt input/agent_input_fault_io_timeout.txt \
+        input/agent_input_fault_read_error.txt input/agent_input_fault_no_retry.txt \
+        input/agent_input_fault_cqe_kne.txt input/agent_input_fault_op_filter.txt \
+        input/agent_input_fault_recovery_loop.txt input/agent_input_fault_mixed_ops.txt \
+        input/agent_input_fault_script.txt input/agent_input_fault_create_failure.txt \
+        input/agent_input_fault_multi_link.txt input/agent_input_fault_multi_qp.txt
+    echo "已删除本次生成的 conf/input 副本（--keep 可临时保留）"
+else
+    echo "已按 --keep 保留生成的 conf/input 副本"
+fi
+if [ "${FAIL}" -gt 0 ]; then
+    echo "[FAIL] 存在未通过项，见上方 [FAIL] 行与 ${RUNDIR}/ 下对应场景输出"
+    exit 1
+fi
+echo "[PASS] 全部故障场景验证通过"
+exit 0

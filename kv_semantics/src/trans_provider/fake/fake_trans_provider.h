@@ -37,12 +37,40 @@
 
 namespace kv {
 
+// 序列注入的单项（fake_fault.script 按逗号拆分后逐项解析）：
+// skip=true 表示该项不注入（正常执行）；isEntry=false 时 cqeStatus 为子批级
+// 注入码，isEntry=true 时 entryCode 为 entry 级注入码（整批同码）。
+struct FaultScriptItem {
+    bool skip{false};
+    bool isEntry{false};
+    std::uint16_t cqeStatus{0};
+    std::uint8_t entryCode{0};
+};
+
 struct FakeTransProviderConfig {
     std::string storePath{"./asu-fake-backend-store"};
     std::uint64_t latencyUs{1000};
     bool completeImmediately{false};
     std::int32_t deviceId{0};
     std::size_t workerThreads{4};
+
+    // ---- 故障注入旋钮（缺省全关，行为与无注入完全一致）----
+    // 子批级注入：完成 CQE 的状态位直接取该值（0 = 不注入）
+    std::uint16_t cqeStatus{0};
+    // entry 级注入（仅 BatchStore / BatchRetrieve）：check_result_buffer 完成按列表轮转
+    std::vector<std::uint8_t> entryCodes{};
+    // 注入预算：-1 = 全部匹配请求；>= 0 = 仅前 N 个匹配请求（重试重发是新请求）
+    std::int64_t injectCount{-1};
+    // 按请求序列注入（非空时优先于 cqeStatus / entryCodes / injectCount）：ok 项走正常执行
+    std::vector<FaultScriptItem> script{};
+    // 建链失败注入：跳过前 skip 次建链（覆盖启动建链），随后 count 次失败
+    std::int64_t createFailureSkip{0};
+    std::int64_t createFailureCount{0};
+    // 注入的 op 开关（单/批同算一族）
+    bool injectStore{true};
+    bool injectLoad{true};
+    bool injectDelete{true};
+    bool injectQuery{true};
 };
 
 class FakeTransProvider : public TransProvider {
@@ -91,6 +119,8 @@ private:
     Status ResolveLocalAddress(const void* providerAddr, std::size_t size, void*& localAddr);
     void ProcessIoTask(IoTask& task);
 
+    bool TakeInjectBudget();
+
     bool StoreBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset, std::uint64_t addr,
                     std::uint32_t length);
     bool LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset, std::uint64_t addr,
@@ -115,8 +145,23 @@ private:
     std::mutex registeredMemoryMu_;
     std::unordered_map<MRHandle, RegisteredMemory> registeredMemories_;
     std::unique_ptr<WorkerPool> workerPool_;
+    std::atomic<std::int64_t> injectedCount_{0};
+    std::atomic<std::uint64_t> scriptIndex_{0};
+    std::atomic<std::uint64_t> createCalls_{0};
 };
 
+// 从 TransportConfig.attrs 解析后端与注入旋钮。注入键（缺省全关）：
+//   fake_fault.cqe_status            = busy|write_fault|read_error|io_timeout|internal_error|
+//                                      key_not_exist|…|0xNNN（子批级）
+//   fake_fault.entry_codes           = 逗号分隔：retry_advised|no_retry_advised|not_found|
+//                                      data_not_exist|0xN（entry 级，按 entry 轮转）
+//   fake_fault.inject_count          = N（-1=全部，缺省；N>=0 仅前 N 个匹配请求）
+//   fake_fault.inject_op             = 逗号分隔：store|load|delete|query|all（缺省 all）
+//   fake_fault.script                = 逗号分隔按请求序列注入（优先于上面三个标量旋钮，
+//                                      按序循环）：ok=正常；CQE 名或 0xNNN=子批级；
+//                                      ra|no_retry|not_found|data_not_exist=entry 级
+//   fake_fault.create_failure_skip   = N（前 N 次建链正常，缺省 0）
+//   fake_fault.create_failure_count  = M（随后 M 次建链失败，缺省 0）
 FakeTransProviderConfig MakeFakeTransProviderConfig(const TransportConfig& config);
 
 }  // namespace kv
