@@ -187,7 +187,8 @@ cmake --build build -j
 ctest --test-dir build -j8
 ```
 
-`BUILD_KV_CLIENT_PROVIDER_ROCE=ON` requires `infiniband/verbs.h` and
+`BUILD_KV_CLIENT_PROVIDER_ROCE=ON` (or `BUILD_KV_CLIENT_PROVIDER_CPU_ROCE=ON`,
+the CPU IO alias of the same switch) requires `infiniband/verbs.h` and
 `libibverbs` (package `libibverbs-dev`); configuration fails with a clear
 message when they are missing.
 

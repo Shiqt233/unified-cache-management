@@ -168,6 +168,7 @@ TransProviderType ParseConfigTransProviderType(std::string value)
     if (value == "AICPU") { return TransProviderType::AICPU; }
     if (value == "CPU") { return TransProviderType::CPU; }
     if (value == "HCCP_KV_OVER_ROCE") { return TransProviderType::HCCP_KV_OVER_ROCE; }
+    if (value == "CPU_ROCE" || value == "CPU-ROCE") { return TransProviderType::CPU_ROCE; }
     return TransProviderType::UNSUPPORTED;
 }
 
