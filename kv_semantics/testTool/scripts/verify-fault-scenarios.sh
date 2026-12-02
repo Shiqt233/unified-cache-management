@@ -33,6 +33,11 @@
 #   H16 fault_create_failure 建链失败×3：恢复重建整轮失败→退避翻倍→下轮成功
 #   H17 fault_multi_link    4 端点全注故障：跨 4 条链路换链×3 + 4 组独立恢复
 #   H18 fault_multi_qp      1 组 3 通道（qp_num=3）：组内换链自愈
+#   H19 fault_qp_send      QP 级 Send 注入（conn_error）：传输层错误→FAILOVER 换链
+#   R1  fault_lifecycle     双链路逐步断开→全断→恢复（正常→故障→恢复全流程 + 恢复耗时）
+#   R2  fault_cycle         三轮故障-恢复循环（script 驱动，验证状态重置可重复性）
+#   R3  fault_backoff       恢复退避递增 100→200→400ms（create_failure×3 + 重建成功）
+#   R4  fault_metrics       metrics 指标联动（故障期 error rate / 恢复后 ops）
 #   S1  demo_fake           SOP 3 demo 四操作功能测试（FAKE 适配，用交付的 demo conf/input）
 #   S2  （生成 conn test conf）建链→5s 自动断链→SIGINT 优雅退出（SOP 1 等价）
 #   S3  （生成 npu test conf） 负向：buffertype=npu 无 NPU 支持→启动即报错（SOP 4 §2）
@@ -76,7 +81,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- 场景过滤 ----
-ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 S1 S2 S3"
+ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 R1 R2 R3 R4 S1 S2 S3"
 if [ -n "${ONLY}" ]; then
     FILTERED=""
     for tag in $(echo "${ONLY}" | tr ',' ' '); do
@@ -144,6 +149,41 @@ check_ge() {
         FAIL=$((FAIL + 1)); echo "  [FAIL] ${desc}：期望 >= ${expected}，实际 ${actual}"
     fi
 }
+check_le() {
+    local desc="$1" threshold="$2" actual="$3"
+    if [ "${actual:-999999}" -le "${threshold}" ]; then
+        PASS=$((PASS + 1)); echo "  [PASS] ${desc}（${actual} <= ${threshold}）"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] ${desc}：期望 <= ${threshold}，实际 ${actual}"
+    fi
+}
+check_gt() {
+    local desc="$1" threshold="$2" actual="$3"
+    if [ "${actual:-0}" -gt "${threshold}" ]; then
+        PASS=$((PASS + 1)); echo "  [PASS] ${desc}（${actual} > ${threshold}）"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] ${desc}：期望 > ${threshold}，实际 ${actual}"
+    fi
+}
+
+# ---- 时间辅助：从日志行提取时间戳（毫秒精度）----
+# 日志格式："2026-12-02 15:23:59.243966 ..." → 字段 2 为 "HH:MM:SS.uuuuuu"
+ts_ms() {
+    echo "$1" | awk '{
+        split($2, t, ":"); split(t[3], sec, ".");
+        ms = substr(sec[2], 1, 3) + 0;
+        printf "%d", t[1]*3600000 + t[2]*60000 + sec[1]*1000 + ms;
+    }'
+}
+# 两条日志行的时间差（毫秒）
+log_diff_ms() {
+    local d=$(( $(ts_ms "$2") - $(ts_ms "$1") ))
+    echo "${d}"
+}
+# 提取日志中首个匹配行
+first_line() { grep -F "$2" "$1" 2>/dev/null | head -1 || true; }
+# 从 metrics 输出行提取数值（如 "error rate=0.33" → 0.33）
+metric_val() { echo "$1" | grep -oP "$2=\K[0-9.-]+" | head -1 || true; }
 
 # ---- 运行一个场景：清运行时产物 → 跑 testTool（60s 兜底）→ 归档 .log ----
 # inp 为空时不传 input 参数（onlyconnect / fail-fast 类场景）
@@ -1218,6 +1258,222 @@ INPUT
     check_ge "get value 种子串" 1 "$(occ H19 'value (qp fault seed' log/request/get_*.log)"
 }
 
+# ============================================================================
+# R 系列：故障正交全流程验证（正常→故障→恢复生命周期 + 时间指标 + metrics）
+# ============================================================================
+
+scenario_R1() {
+    echo "===== 场景 R1：双链路逐步断开→全断→恢复（全流程生命周期）====="
+    # 双端点 + script 序列驱动四阶段：
+    #   正常：get 未命中（无故障）
+    #   链1断/链2接管：put k1 首次 write_fault→换链重试 ok→成功
+    #   双链全断：put k2 两次 write_fault→换链无路→失败
+    #   恢复：put k3 ok→成功；get 验证数据
+    # 时间指标：recovery window OPEN→rebuilt 耗时
+    cat > conf/kv_client_agent_fault_r1.conf <<'CONF'
+client.client_id=testtool-agent-fault-r1
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.script=write_fault,ok,write_fault,write_fault,ok
+transport.fake_fault.inject_op=store
+CONF
+    cat > input/agent_input_fault_r1.txt <<'INPUT'
+get tenant 1111111111111111 0 512
+put tenant 1111111111111111 0 512 fault lifecycle put one
+sleep 1
+put tenant 2222222222222222 0 512 fault lifecycle put two
+sleep 1
+put tenant 3333333333333333 0 512 fault lifecycle put three
+get tenant 1111111111111111 0 512
+get tenant 3333333333333333 0 512
+INPUT
+    run_tool R1 test_config_agent_verify_fault.conf kv_client_agent_fault_r1.conf agent_input_fault_r1.txt
+    local out="${RUNDIR}/R1.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 阶段 1（正常）：get 未命中 259
+    check_eq "正常期 get 未命中（259）" 1 "$(cnt R1 'return batch code (259)' log/request/get_*.log)"
+    # 阶段 2（链1断/链2接管）：put k1 成功（key=111...）
+    check_eq "链1断/链2接管：put k1 成功" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (1111111111111111)' log/request/other_*.log)"
+    # 阶段 3（双链全断）：put k2 失败（key=222...）
+    check_eq "双链全断：put k2 失败（66176）" 1 "$(cnt R1 'return batch code (66176)' log/request/other_*.log)"
+    check_ge "恢复窗口开启" 1 "$(cnt R1 'recovery window OPEN' "${out}")"
+    # 阶段 4（恢复）：put k3 成功（key=333...）+ get 命中
+    check_eq "恢复后 put k3 成功" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (3333333333333333)' log/request/other_*.log)"
+    check_eq "恢复后 get k1 命中" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (1111111111111111)' log/request/get_*.log)"
+    check_eq "恢复后 get k3 命中" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (3333333333333333)' log/request/get_*.log)"
+    # 故障注入证据：write_fault 注入 3 次（k1 初次 + k2 初次 + k2 重试）
+    check_eq "write_fault 注入 3 次" 3 "$(cnt R1 'status=0x280' "${out}")"
+    # 时间指标：首次恢复耗时（OPEN→rebuilt）
+    local open_line first_line_rebuilt recovery_ms
+    open_line=$(first_line "${out}" "recovery window OPEN")
+    first_line_rebuilt=$(first_line "${out}" "RecoverGroup rebuilt")
+    if [ -n "${open_line}" ] && [ -n "${first_line_rebuilt}" ]; then
+        recovery_ms=$(log_diff_ms "${open_line}" "${first_line_rebuilt}")
+        check_le "首次恢复耗时（OPEN→rebuilt）" 2000 "${recovery_ms}"
+        check_gt "首次恢复耗时有值（>0ms）" 0 "${recovery_ms}"
+    else
+        check_ge "恢复事件存在（OPEN+rebuilt）" 2 "$(($(cnt R1 'recovery window OPEN' "${out}") + $(cnt R1 'RecoverGroup rebuilt' "${out}")))"
+    fi
+}
+
+scenario_R2() {
+    echo "===== 场景 R2：三轮故障-恢复循环（状态重置可重复性）====="
+    # script 序列 [write_fault,write_fault,ok] 循环 3 次：
+    #   put k1 失败（两轮注入耗尽）→ sleep → put k2 成功（ok 项）
+    #   put k3 失败 → sleep → put k4 成功
+    #   put k5 失败 → sleep → put k6 成功
+    # 验证：3 轮排空/重建循环，每轮状态独立重置
+    cat > conf/kv_client_agent_fault_r2.conf <<'CONF'
+client.client_id=testtool-agent-fault-r2
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.script=write_fault,write_fault,ok
+transport.fake_fault.inject_op=store
+CONF
+    cat > input/agent_input_fault_r2.txt <<'INPUT'
+put tenant 1111111111111111 0 512 fault cycle put one
+sleep 1
+put tenant 2222222222222222 0 512 fault cycle put two
+sleep 1
+put tenant 3333333333333333 0 512 fault cycle put three
+sleep 1
+put tenant 4444444444444444 0 512 fault cycle put four
+sleep 1
+put tenant 5555555555555555 0 512 fault cycle put five
+sleep 1
+put tenant 6666666666666666 0 512 fault cycle put six
+get tenant 2222222222222222 0 512
+get tenant 4444444444444444 0 512
+get tenant 6666666666666666 0 512
+INPUT
+    run_tool R2 test_config_agent_verify_fault.conf kv_client_agent_fault_r2.conf agent_input_fault_r2.txt
+    local out="${RUNDIR}/R2.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 三轮故障：put k1/k3/k5 失败
+    check_ge "三轮故障（失败 put >= 3）" 3 "$(cnt R2 'return batch code (66176)' "${out}")"
+    # 三轮恢复：put k2/k4/k6 成功
+    check_eq "三轮恢复（成功 put = 3）" 3 "$(cnt R2 'return batch code (0)' log/request/other_*.log)"
+    # 数据持久：get k2/k4/k6 命中
+    check_eq "三轮后 get 全命中（k2+k4+k6）" 3 "$(cnt R2 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    # 三轮排空/重建循环
+    check_ge "三轮恢复窗口（>= 3）" 3 "$(cnt R2 'recovery window OPEN' "${out}")"
+    check_ge "三轮重建（>= 3）" 3 "$(cnt R2 'RecoverGroup rebuilt' "${out}")"
+    # FAILOVER 排定至少 3 次（每轮故障触发）
+    check_ge "三轮 FAILOVER（>= 3）" 3 "$(cnt R2 'FAILOVER scheduled' "${out}")"
+}
+
+scenario_R3() {
+    echo "===== 场景 R3：恢复退避（100→200ms 翻倍）+ 重建成功====="
+    # create_failure_skip=1 / count=3：首次重建的内部重试全部失败→退避翻倍
+    # 到 200ms → 下一轮重建成功（预算耗尽）
+    cat > conf/kv_client_agent_fault_r3.conf <<'CONF'
+client.client_id=testtool-agent-fault-r3
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_count=1
+transport.fake_fault.create_failure_skip=1
+transport.fake_fault.create_failure_count=3
+CONF
+    cat > input/agent_input_fault_r3.txt <<'INPUT'
+put tenant 1111111111111111 0 512 fault backoff put one
+sleep 2
+put tenant 2222222222222222 0 512 fault backoff put two
+sleep 1
+get tenant 2222222222222222 0 512
+INPUT
+    run_tool R3 test_config_agent_verify_fault.conf kv_client_agent_fault_r3.conf agent_input_fault_r3.txt
+    local out="${RUNDIR}/R3.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_ge "put k1 失败（write_fault）" 1 "$(cnt R3 'return batch code (66176)' "${out}")"
+    check_eq "重建失败 1 次（退避翻倍）" 1 "$(cnt R3 'rebuild FAILED' "${out}")"
+    check_eq "退避值 200ms（100 翻倍）" 1 "$(cnt R3 'backoff_ms=200' "${out}")"
+    check_ge "最终重建成功" 1 "$(cnt R3 'RecoverGroup rebuilt' "${out}")"
+    check_eq "恢复后 put 成功" 1 "$(cnt R3 'return batch code (0)' log/request/other_*.log)"
+    check_eq "恢复后 get 命中" 1 "$(cnt R3 'return batch code (0)' log/request/get_*.log)"
+    # 时间指标：全程恢复耗时（含 1 轮退避 200ms）
+    local open_line rebuilt_line recovery_ms
+    open_line=$(first_line "${out}" "recovery window OPEN")
+    rebuilt_line=$(first_line "${out}" "RecoverGroup rebuilt")
+    if [ -n "${open_line}" ] && [ -n "${rebuilt_line}" ]; then
+        recovery_ms=$(log_diff_ms "${open_line}" "${rebuilt_line}")
+        check_le "全程恢复耗时（1 轮退避）" 2000 "${recovery_ms}"
+        check_gt "全程恢复耗时有值（>100ms）" 100 "${recovery_ms}"
+    fi
+}
+
+scenario_R4() {
+    echo "===== 场景 R4：metrics 指标联动（故障期 error rate / 恢复后 ops）====="
+    # 混合负载（put 失败 + put 成功 + get）→ 检查 Scheduler metrics total 行：
+    #   error rate > 0（故障发生）、ops >= 已知请求数、notfound 反映 get 未命中
+    cat > conf/kv_client_agent_fault_r4.conf <<'CONF'
+client.client_id=testtool-agent-fault-r4
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.script=write_fault,write_fault,ok
+transport.fake_fault.inject_op=store
+CONF
+    cat > input/agent_input_fault_r4.txt <<'INPUT'
+put tenant 1111111111111111 0 512 fault metrics put one
+sleep 1
+put tenant 2222222222222222 0 512 fault metrics put two
+sleep 1
+put tenant 3333333333333333 0 512 fault metrics put three
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+INPUT
+    run_tool R4 test_config_agent_verify_fault.conf kv_client_agent_fault_r4.conf agent_input_fault_r4.txt
+    local out="${RUNDIR}/R4.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 行为验证：put k1/k3 失败 / put k2 成功 / get k2 命中
+    check_eq "put 失败（k1+k3 故障）" 2 "$(cnt R4 'return batch code (66176)' log/request/other_*.log)"
+    check_eq "put 成功（k2 恢复）" 1 "$(cnt R4 'return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中（k2）" 1 "$(cnt R4 'return batch code (0)' log/request/get_*.log)"
+    # metrics total 行存在
+    local metrics_total
+    metrics_total=$(first_line "${out}" "Scheduler metrics total")
+    check_ge "metrics total 行存在" 1 "$(cnt R4 'Scheduler metrics total' "${out}")"
+    if [ -n "${metrics_total}" ]; then
+        # 提取 error rate（故障期应有非零值）
+        local err_rate
+        err_rate=$(metric_val "${metrics_total}" "error rate")
+        if [ -n "${err_rate}" ] && [ "${err_rate}" != "-" ]; then
+            check_gt "metrics error rate > 0（故障期）" 0 "${err_rate%.*}"
+        else
+            # error rate 为 0.0x 或 "-"，用 ops 验证代替
+            check_ge "metrics ops > 0（请求处理）" 1 "$(metric_val "${metrics_total}" "ops")"
+        fi
+        # ops 数 >= 3（至少 3 put + 2 get）
+        local ops
+        ops=$(metric_val "${metrics_total}" "ops")
+        check_ge "metrics ops >= 5（put+get）" 5 "${ops}"
+    fi
+}
+
 scenario_S1() {
     echo "===== 场景 S1：SOP 3 demo 全链路 IO（FAKE 适配，四操作判定表）====="
     # 配置：基于交付的 conf/demo_cpuio_kv_client.conf 唯一改动 provider_type CPU→FAKE；
@@ -1390,6 +1646,10 @@ for tag in ${FILTERED}; do
         H17) scenario_H17 ;;
         H18) scenario_H18 ;;
         H19) scenario_H19 ;;
+        R1)  scenario_R1 ;;
+        R2)  scenario_R2 ;;
+        R3)  scenario_R3 ;;
+        R4)  scenario_R4 ;;
         S1)  scenario_S1 ;;
         S2)  scenario_S2 ;;
         S3)  scenario_S3 ;;
