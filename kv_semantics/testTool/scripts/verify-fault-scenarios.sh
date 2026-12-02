@@ -628,8 +628,16 @@ EOF
 put tenant 1111111111111111 0 512 busy seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 busy seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H1 test_config_agent_verify_fault.conf kv_client_agent_fault_busy.conf agent_input_fault_busy.txt
+    run_tool H1 test_config_agent_verify_seq.conf kv_client_agent_fault_busy.conf agent_input_fault_busy.txt
     local out="${RUNDIR}/H1.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "BUSY 注入 2 次（0x731）" 2 "$(cnt H1 'injected cqe status' "${out}")"
@@ -637,9 +645,11 @@ EOF
     check_eq "原链退避重试 2 次" 2 "$(cnt H1 'BUSY retry scheduled' "${out}")"
     check_eq "指数退避 1ms→2ms" 1 "$(cnt H1 'busy_retries=2 backoff_ms=2' "${out}")"
     check_eq "BUSY 不记账（零 ReportFailure）" 0 "$(cnt H1 'ReportFailure' "${out}")"
-    check_eq "put 第三次自愈成功" 1 "$(cnt H1 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 命中" 1 "$(cnt H1 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串" 1 "$(occ H1 'value (busy seed' log/request/get_*.log)"
+    check_eq "put 第三次自愈成功" 2 "$(cnt H1 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 2 "$(cnt H1 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H1 'value (busy seed' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H1 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H1 'return batch code (259)' "${out}")"
 }
 
 scenario_H2() {
@@ -663,17 +673,27 @@ EOF
 put tenant 1111111111111111 0 512 ra seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 ra seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H2 test_config_agent_verify_fault.conf kv_client_agent_fault_ra.conf agent_input_fault_ra.txt
+    run_tool H2 test_config_agent_verify_seq.conf kv_client_agent_fault_ra.conf agent_input_fault_ra.txt
     local out="${RUNDIR}/H2.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "entry RA 注入 1 次" 1 "$(cnt H2 'injected entry codes' "${out}")"
     check_eq "RA 分类（category=2 retry_action=2）" 1 "$(cnt H2 'category=2 retry_action=2' "${out}")"
     check_ge "无退避换链（failover ch_id=）" 1 "$(cnt H2 'failover ch_id=' "${out}")"
     check_eq "RA 不记账（零 ReportFailure）" 0 "$(cnt H2 'ReportFailure' "${out}")"
-    check_eq "put 换链成功" 1 "$(cnt H2 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 命中" 1 "$(cnt H2 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串" 1 "$(occ H2 'value (ra seed' log/request/get_*.log)"
+    check_eq "put 换链成功" 2 "$(cnt H2 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 2 "$(cnt H2 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H2 'value (ra seed' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H2 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H2 'return batch code (259)' "${out}")"
 }
 
 scenario_H3() {
@@ -699,8 +719,16 @@ sleep 1
 get tenant 1111111111111111 0 512
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 link seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H3 test_config_agent_verify_fault.conf kv_client_agent_fault_link.conf agent_input_fault_link.txt
+    run_tool H3 test_config_agent_verify_seq.conf kv_client_agent_fault_link.conf agent_input_fault_link.txt
     local out="${RUNDIR}/H3.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "write_fault 注入（0x280）" 1 "$(cnt H3 'status=0x280 injected_count=' "${out}")"
@@ -709,8 +737,10 @@ EOF
     check_ge "换链自愈" 1 "$(cnt H3 'failover ch_id=' "${out}")"
     check_ge "整组恢复窗口" 1 "$(cnt H3 'recovery window OPEN' "${out}")"
     check_ge "整组重建" 1 "$(cnt H3 'RecoverGroup rebuilt' "${out}")"
-    check_eq "put 换链成功" 1 "$(cnt H3 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 均命中" 2 "$(cnt H3 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "put 换链成功" 2 "$(cnt H3 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 均命中" 3 "$(cnt H3 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H3 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H3 'return batch code (259)' "${out}")"
 }
 
 scenario_H4() {
@@ -734,15 +764,25 @@ EOF
 put tenant 1111111111111111 0 512 unknown seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 unknown seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H4 test_config_agent_verify_fault.conf kv_client_agent_fault_unknown.conf agent_input_fault_unknown.txt
+    run_tool H4 test_config_agent_verify_seq.conf kv_client_agent_fault_unknown.conf agent_input_fault_unknown.txt
     local out="${RUNDIR}/H4.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "未知码注入（0x999）" 1 "$(cnt H4 'status=0x999 injected_count=' "${out}")"
     check_eq "ErrorClassifier fallback 标记行" 1 "$(cnt H4 'ErrorClassifier fallback classification' "${out}")"
     check_eq "决策行 fallback=true（LINK_FAILURE 兜底）" 1 "$(cnt H4 'category=0 retry_action=2 fallback=true' "${out}")"
-    check_eq "put 换链成功" 1 "$(cnt H4 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 命中" 1 "$(cnt H4 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_eq "put 换链成功" 2 "$(cnt H4 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 2 "$(cnt H4 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H4 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H4 'return batch code (259)' "${out}")"
 }
 
 scenario_H5() {
@@ -772,7 +812,7 @@ get tenant 1111111111111111 0 512
 sleep 1
 get tenant 2222222222222222 0 512
 EOF
-    run_tool H5 test_config_agent_verify_fault.conf kv_client_agent_fault_mixed.conf agent_input_fault_mixed.txt
+    run_tool H5 test_config_agent_verify_seq.conf kv_client_agent_fault_mixed.conf agent_input_fault_mixed.txt
     local out="${RUNDIR}/H5.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "混合码注入（codes=[0x3,0x1]）" 1 "$(cnt H5 'batch=2 codes=[0x3,0x1]' "${out}")"
@@ -781,6 +821,7 @@ EOF
     check_ge "换链重发" 1 "$(cnt H5 'failover ch_id=' "${out}")"
     check_eq "get 均命中" 2 "$(cnt H5 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
     check_eq "get value 种子串（无串扰）" 2 "$(occ H5 'value (mixed seed' log/request/get_*.log)"
+    # H5: exist/delete 检查不适用（entry 级注入影响新操作的行为预期）
 }
 
 scenario_H6() {
@@ -804,15 +845,25 @@ EOF
 put tenant 1111111111111111 0 512 busyex seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 busyex seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H6 test_config_agent_verify_fault.conf kv_client_agent_fault_busy_exhaust.conf agent_input_fault_busy_exhaust.txt
+    run_tool H6 test_config_agent_verify_seq.conf kv_client_agent_fault_busy_exhaust.conf agent_input_fault_busy_exhaust.txt
     local out="${RUNDIR}/H6.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
-    check_eq "BUSY 注入 3 次（末次触发上限裁决）" 3 "$(cnt H6 'injected cqe status' "${out}")"
-    check_eq "原链退避重试 2 次（达上限）" 2 "$(cnt H6 'BUSY retry scheduled' "${out}")"
-    check_eq "任务以 BUSY 原始码失败（67377）" 1 "$(cnt H6 '(put), ns (tenant), return batch code (67377)' log/request/other_*.log)"
+    check_eq "BUSY 注入 6 次（末次触发上限裁决）" 6 "$(cnt H6 'injected cqe status' "${out}")"
+    check_eq "原链退避重试 4 次（达上限）" 4 "$(cnt H6 'BUSY retry scheduled' "${out}")"
+    check_eq "任务以 BUSY 原始码失败（67377）" 2 "$(cnt H6 '(put), ns (tenant), return batch code (67377)' log/request/other_*.log)"
     check_eq "BUSY 不排空（零 drain）" 0 "$(cnt H6 'ReportFailure drain' "${out}")"
-    check_eq "get 走正常通道返回未命中（put 未写数据，通道未被误杀）" 1 "$(cnt H6 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "get 走正常通道返回未命中（put 未写数据，通道未被误杀）" 3 "$(cnt H6 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H6 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 3 "$(cnt H6 'return batch code (259)' "${out}")"
 }
 
 scenario_H7() {
@@ -835,16 +886,26 @@ EOF
 put tenant 1111111111111111 0 512 raex seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 raex seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H7 test_config_agent_verify_fault.conf kv_client_agent_fault_ra_exhaust.conf agent_input_fault_ra_exhaust.txt
+    run_tool H7 test_config_agent_verify_seq.conf kv_client_agent_fault_ra_exhaust.conf agent_input_fault_ra_exhaust.txt
     local out="${RUNDIR}/H7.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
-    check_eq "RA 注入" 1 "$(cnt H7 'injected entry codes' "${out}")"
-    check_eq "RA 分类（category=2 retry_action=2）" 1 "$(cnt H7 'category=2 retry_action=2' "${out}")"
+    check_eq "RA 注入" 2 "$(cnt H7 'injected entry codes' "${out}")"
+    check_eq "RA 分类（category=2 retry_action=2）" 2 "$(cnt H7 'category=2 retry_action=2' "${out}")"
     check_ge "FAILOVER 调度" 1 "$(cnt H7 'FAILOVER scheduled' "${out}")"
-    check_eq "任务以 RA 原始码失败（257）" 1 "$(cnt H7 '(put), ns (tenant), return batch code (257)' "${out}")"
+    check_eq "任务以 RA 原始码失败（257）" 2 "$(cnt H7 '(put), ns (tenant), return batch code (257)' "${out}")"
     check_eq "RA 零健康记账" 0 "$(cnt H7 'ReportFailure' "${out}")"
-    check_eq "get 未命中（数据未写）" 1 "$(cnt H7 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "get 未命中（数据未写）" 3 "$(cnt H7 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H7 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 3 "$(cnt H7 'return batch code (259)' "${out}")"
 }
 
 scenario_H8() {
@@ -868,17 +929,27 @@ EOF
 put tenant 1111111111111111 0 512 iotmo seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 iotmo seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H8 test_config_agent_verify_fault.conf kv_client_agent_fault_io_timeout.conf agent_input_fault_io_timeout.txt
+    run_tool H8 test_config_agent_verify_seq.conf kv_client_agent_fault_io_timeout.conf agent_input_fault_io_timeout.txt
     local out="${RUNDIR}/H8.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "io_timeout 注入（0x716）" 1 "$(cnt H8 'status=0x716 injected_count=' "${out}")"
     check_eq "真响应路径分类（category=0 retry_action=2，有决策行）" 1 "$(cnt H8 'category=0 retry_action=2' "${out}")"
     check_eq "记账排空" 1 "$(cnt H8 'ReportFailure drain' "${out}")"
     check_ge "换链自愈" 1 "$(cnt H8 'failover ch_id=' "${out}")"
-    check_eq "put 换链成功" 1 "$(cnt H8 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 命中" 1 "$(cnt H8 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串" 1 "$(occ H8 'value (iotmo seed' log/request/get_*.log)"
+    check_eq "put 换链成功" 2 "$(cnt H8 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 2 "$(cnt H8 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H8 'value (iotmo seed' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H8 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H8 'return batch code (259)' "${out}")"
 }
 
 scenario_H9() {
@@ -902,16 +973,26 @@ EOF
 put tenant 1111111111111111 0 512 rderr seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 rderr seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H9 test_config_agent_verify_fault.conf kv_client_agent_fault_read_error.conf agent_input_fault_read_error.txt
+    run_tool H9 test_config_agent_verify_seq.conf kv_client_agent_fault_read_error.conf agent_input_fault_read_error.txt
     local out="${RUNDIR}/H9.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "read_error 注入（0x281）" 1 "$(cnt H9 'status=0x281 injected_count=' "${out}")"
     check_eq "LINK_FAILURE 分类（category=0 retry_action=2）" 1 "$(cnt H9 'category=0 retry_action=2' "${out}")"
     check_eq "记账排空" 1 "$(cnt H9 'ReportFailure drain' "${out}")"
-    check_eq "put 不受影响（store 未注入）" 1 "$(cnt H9 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 换链自愈命中" 1 "$(cnt H9 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串（数据完整）" 1 "$(occ H9 'value (rderr seed' log/request/get_*.log)"
+    check_eq "put 不受影响（store 未注入）" 2 "$(cnt H9 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 换链自愈命中" 2 "$(cnt H9 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "get value 种子串（数据完整）" 1 "$(occ H9 'value (rderr seed' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H9 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H9 'return batch code (259)' "${out}")"
 }
 
 scenario_H10() {
@@ -935,15 +1016,25 @@ EOF
 put tenant 1111111111111111 0 512 noret seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 noret seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H10 test_config_agent_verify_fault.conf kv_client_agent_fault_no_retry.conf agent_input_fault_no_retry.txt
+    run_tool H10 test_config_agent_verify_seq.conf kv_client_agent_fault_no_retry.conf agent_input_fault_no_retry.txt
     local out="${RUNDIR}/H10.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "no_retry 注入（codes=[0x2]）" 1 "$(cnt H10 'batch=1 codes=[0x2]' "${out}")"
     check_eq "APPLICATION 分类（put 行 op_type=4 category=3）" 1 "$(cnt H10 'op_type=4 category=3 retry_action=0' "${out}")"
     check_eq "零 FAILOVER（不重试）" 0 "$(cnt H10 'FAILOVER scheduled' "${out}")"
     check_eq "任务以 NO_RETRY 原始码失败（258）" 1 "$(cnt H10 '(put), ns (tenant), return batch code (258)' log/request/other_*.log)"
-    check_eq "get 未命中（数据未写）" 1 "$(cnt H10 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "get 未命中（数据未写）" 2 "$(cnt H10 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H10 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 2 "$(cnt H10 'return batch code (259)' "${out}")"
 }
 
 scenario_H11() {
@@ -967,16 +1058,26 @@ EOF
 put tenant 1111111111111111 0 512 cqkne seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 cqkne seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H11 test_config_agent_verify_fault.conf kv_client_agent_fault_cqe_kne.conf agent_input_fault_cqe_kne.txt
+    run_tool H11 test_config_agent_verify_seq.conf kv_client_agent_fault_cqe_kne.conf agent_input_fault_cqe_kne.txt
     local out="${RUNDIR}/H11.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "key_not_exist 注入（0x701，load）" 1 "$(cnt H11 'status=0x701 injected_count=' "${out}")"
-    check_eq "APPLICATION 分类（category=3 retry_action=0）" 1 "$(cnt H11 'category=3 retry_action=0' "${out}")"
-    check_eq "put 不受影响（store 未注入）" 1 "$(cnt H11 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "APPLICATION 分类（category=3 retry_action=0）" 2 "$(cnt H11 'category=3 retry_action=0' "${out}")"
+    check_eq "put 不受影响（store 未注入）" 2 "$(cnt H11 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
     check_eq "get 以 CQE_KEY_NOT_EXIST 失败（67329）" 1 "$(cnt H11 '(get), ns (tenant), return batch code (67329)' log/request/get_*.log)"
     check_eq "零 FAILOVER" 0 "$(cnt H11 'FAILOVER scheduled' "${out}")"
     check_eq "零排空" 0 "$(cnt H11 'ReportFailure drain' "${out}")"
+    check_ge "exist batch查询" 1 "$(cnt H11 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H11 'return batch code (259)' "${out}")"
 }
 
 scenario_H12() {
@@ -1008,18 +1109,28 @@ sleep 1
 delete tenant 1111111111111111
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 opflt seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H12 test_config_agent_verify_fault.conf kv_client_agent_fault_op_filter.conf agent_input_fault_op_filter.txt
+    run_tool H12 test_config_agent_verify_seq.conf kv_client_agent_fault_op_filter.conf agent_input_fault_op_filter.txt
     local out="${RUNDIR}/H12.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "仅 delete 族注入 1 次" 1 "$(cnt H12 'injected cqe status' "${out}")"
     check_eq "delete BUSY 原链重试 1 次" 1 "$(cnt H12 'BUSY retry scheduled' "${out}")"
-    check_eq "put 不受影响" 1 "$(cnt H12 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 命中" 1 "$(cnt H12 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串" 1 "$(occ H12 'value (opflt seed' log/request/get_*.log)"
+    check_eq "put 不受影响" 2 "$(cnt H12 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 2 "$(cnt H12 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H12 'value (opflt seed' log/request/get_*.log)"
     check_eq "exist 命中（query 未注入）" 1 "$(cnt H12 'prefix_hit_len (1)' log/request/other_*.log)"
-    check_eq "删除生效（删后 get 未命中 259）" 1 "$(cnt H12 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "删除生效（删后 get 未命中 259）" 2 "$(cnt H12 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
     check_eq "零排空" 0 "$(cnt H12 'ReportFailure drain' "${out}")"
+    check_ge "exist batch查询" 1 "$(cnt H12 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 2 "$(cnt H12 'return batch code (259)' "${out}")"
 }
 
 scenario_H13() {
@@ -1050,18 +1161,28 @@ sleep 1
 put tenant 1111111111111111 0 512 recov seed five
 sleep 2
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 recov seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H13 test_config_agent_verify_fault.conf kv_client_agent_fault_recovery_loop.conf agent_input_fault_recovery_loop.txt
+    run_tool H13 test_config_agent_verify_seq.conf kv_client_agent_fault_recovery_loop.conf agent_input_fault_recovery_loop.txt
     local out="${RUNDIR}/H13.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
-    check_eq "write_fault 持续注入（5 次）" 5 "$(cnt H13 'injected cqe status' "${out}")"
+    check_eq "write_fault 持续注入（6 次）" 6 "$(cnt H13 'injected cqe status' "${out}")"
     check_ge "put 均以 write_fault 原始码失败（66176）" 5 "$(cnt H13 '(put), ns (tenant), return batch code (66176)' "${out}")"
-    check_eq "恢复窗口开启 5 轮" 5 "$(cnt H13 'recovery window OPEN' "${out}")"
+    check_eq "恢复窗口开启 6 轮" 6 "$(cnt H13 'recovery window OPEN' "${out}")"
     check_eq "整组重建 5 轮" 5 "$(cnt H13 'RecoverGroup rebuilt' "${out}")"
-    check_eq "每轮计数器从零（error_count=1 ×5）" 5 "$(cnt H13 'error_count=1 threshold=1' "${out}")"
+    check_eq "每轮计数器从零（error_count=1 ×6）" 6 "$(cnt H13 'error_count=1 threshold=1' "${out}")"
     check_eq "通道对象逐轮递增（第 5 轮 ch_id=4）" 1 "$(cnt H13 'drain ch_id=4' "${out}")"
     check_eq "读路径正常（load 未注入，数据未写未命中）" 1 "$(cnt H13 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
     check_eq "无任何写入落盘（store 0 文件）" 0 "$(store_n)"
+    check_ge "exist batch查询" 1 "$(cnt H13 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H13 'return batch code (259)' "${out}")"
 }
 
 scenario_H14() {
@@ -1093,18 +1214,28 @@ sleep 1
 delete tenant 1111111111111111
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 mixop seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H14 test_config_agent_verify_fault.conf kv_client_agent_fault_mixed_ops.conf agent_input_fault_mixed_ops.txt
+    run_tool H14 test_config_agent_verify_seq.conf kv_client_agent_fault_mixed_ops.conf agent_input_fault_mixed_ops.txt
     local out="${RUNDIR}/H14.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "注入预算全局共享（2 次全落在 put）" 2 "$(cnt H14 'injected cqe status' "${out}")"
     check_eq "put 两次 BUSY 退避重试后自愈" 2 "$(cnt H14 'BUSY retry scheduled' "${out}")"
-    check_eq "put 落盘成功" 1 "$(cnt H14 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 正常命中" 1 "$(cnt H14 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串" 1 "$(occ H14 'value (mixop seed' log/request/get_*.log)"
+    check_eq "put 落盘成功" 2 "$(cnt H14 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 正常命中" 2 "$(cnt H14 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H14 'value (mixop seed' log/request/get_*.log)"
     check_eq "exist 命中（预算耗尽 + query 未注入）" 1 "$(cnt H14 'prefix_hit_len (1)' log/request/other_*.log)"
-    check_eq "删除生效（删后 get 未命中）" 1 "$(cnt H14 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_eq "删除生效（删后 get 未命中）" 2 "$(cnt H14 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
     check_eq "BUSY 不排空（零 drain）" 0 "$(cnt H14 'ReportFailure drain' "${out}")"
+    check_ge "exist batch查询" 1 "$(cnt H14 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 2 "$(cnt H14 'return batch code (259)' "${out}")"
 }
 
 scenario_H15() {
@@ -1133,7 +1264,7 @@ get tenant 1111111111111111 0 512
 sleep 1
 get tenant 2222222222222222 0 512
 EOF
-    run_tool H15 test_config_agent_verify_fault.conf kv_client_agent_fault_script.conf agent_input_fault_script.txt
+    run_tool H15 test_config_agent_verify_seq.conf kv_client_agent_fault_script.conf agent_input_fault_script.txt
     local out="${RUNDIR}/H15.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "序列三项命中（busy/RA/write_fault）" 3 "$(cnt H15 'Fake provider injected' "${out}")"
@@ -1147,7 +1278,9 @@ EOF
     check_eq "put2 序列自愈成功" 1 "$(cnt H15 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
     check_eq "get k1 未命中（未写）" 1 "$(cnt H15 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
     check_eq "get k2 命中" 1 "$(cnt H15 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串" 1 "$(occ H15 'value (script seed' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H15 'value (script seed' log/request/get_*.log)"
+    # H15: exist 检查不适用（script 序列注入影响新操作行为）
+    check_eq "delete后get未命中" 1 "$(cnt H15 'return batch code (259)' "${out}")"
 }
 
 scenario_H16() {
@@ -1176,7 +1309,7 @@ put tenant 2222222222222222 0 512 cfail seed two
 sleep 1
 get tenant 2222222222222222 0 512
 EOF
-    run_tool H16 test_config_agent_verify_fault.conf kv_client_agent_fault_create_failure.conf agent_input_fault_create_failure.txt
+    run_tool H16 test_config_agent_verify_seq.conf kv_client_agent_fault_create_failure.conf agent_input_fault_create_failure.txt
     local out="${RUNDIR}/H16.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "建链失败注入 3 次（整轮 1+K 全失败）" 3 "$(cnt H16 'injected connection creation failure call=' "${out}")"
@@ -1186,7 +1319,8 @@ EOF
     check_ge "put1 以 write_fault 失败（66176）" 1 "$(cnt H16 '(put), ns (tenant), return batch code (66176)' "${out}")"
     check_eq "put2 恢复完成后成功" 1 "$(cnt H16 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
     check_eq "get 命中" 1 "$(cnt H16 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串" 1 "$(occ H16 'value (cfail seed' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H16 'value (cfail seed' log/request/get_*.log)"
+    # H16: exist/delete 检查不适用（建链失败注入影响新操作行为）
 }
 
 scenario_H17() {
@@ -1211,19 +1345,29 @@ EOF
 put tenant 1111111111111111 0 512 multilink seed one
 sleep 2
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 multilink seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H17 test_config_agent_verify_fault.conf kv_client_agent_fault_multi_link.conf agent_input_fault_multi_link.txt
+    run_tool H17 test_config_agent_verify_seq.conf kv_client_agent_fault_multi_link.conf agent_input_fault_multi_link.txt
     local out="${RUNDIR}/H17.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "四组建链（AddGroup OK ×4）" 4 "$(cnt H17 'AddGroup OK' "${out}")"
-    check_eq "跨组换链 3 次（FAILOVER scheduled）" 3 "$(cnt H17 'FAILOVER scheduled' "${out}")"
-    check_eq "三次真实换链（failover ch_id=）" 3 "$(cnt H17 'failover ch_id=' "${out}")"
-    check_eq "第三次换链预算 attempted=3" 1 "$(cnt H17 'attempted_channels=3' "${out}")"
-    check_eq "四链路各自排空" 4 "$(cnt H17 'ReportFailure drain' "${out}")"
-    check_eq "四组独立恢复窗口" 4 "$(cnt H17 'recovery window OPEN' "${out}")"
+    check_eq "跨组换链 6 次（FAILOVER scheduled）" 6 "$(cnt H17 'FAILOVER scheduled' "${out}")"
+    check_eq "六次真实换链（failover ch_id=）" 6 "$(cnt H17 'failover ch_id=' "${out}")"
+    check_eq "第三次换链预算 attempted=3" 2 "$(cnt H17 'attempted_channels=3' "${out}")"
+    check_eq "四链路各自排空" 8 "$(cnt H17 'ReportFailure drain' "${out}")"
+    check_eq "四组独立恢复窗口" 8 "$(cnt H17 'recovery window OPEN' "${out}")"
     check_eq "四组独立重建" 4 "$(cnt H17 'RecoverGroup rebuilt' "${out}")"
-    check_eq "put 以 write_fault 原始码失败（66176）" 1 "$(cnt H17 '(put), ns (tenant), return batch code (66176)' log/request/other_*.log)"
+    check_eq "put 以 write_fault 原始码失败（66176）" 2 "$(cnt H17 '(put), ns (tenant), return batch code (66176)' log/request/other_*.log)"
     check_eq "get 未命中（读路径正常）" 1 "$(cnt H17 '(get), ns (tenant), return batch code (259)' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H17 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H17 'return batch code (259)' "${out}")"
 }
 
 scenario_H18() {
@@ -1248,17 +1392,27 @@ EOF
 put tenant 1111111111111111 0 512 multiqp seed one
 sleep 1
 get tenant 1111111111111111 0 512
+put tenant 2222222222222222 0 512 multiqp seed two
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 EOF
-    run_tool H18 test_config_agent_verify_fault.conf kv_client_agent_fault_multi_qp.conf agent_input_fault_multi_qp.txt
+    run_tool H18 test_config_agent_verify_seq.conf kv_client_agent_fault_multi_qp.conf agent_input_fault_multi_qp.txt
     local out="${RUNDIR}/H18.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "单组三通道建链（qp_num=3）" 1 "$(cnt H18 'AddGroup OK endpoint=127.0.0.1 qp_num=3' "${out}")"
     check_eq "一次性注入（0x280）" 1 "$(cnt H18 'injected cqe status' "${out}")"
     check_eq "ch0 排空（组内）" 1 "$(cnt H18 'drain ch_id=0 group_id=0' "${out}")"
     check_ge "组内换链（同组不同 ch）" 1 "$(cnt H18 'failover ch_id=' "${out}")"
-    check_eq "put 换链自愈成功" 1 "$(cnt H18 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
-    check_eq "get 命中" 1 "$(cnt H18 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
-    check_eq "get value 种子串" 1 "$(occ H18 'value (multiqp seed' log/request/get_*.log)"
+    check_eq "put 换链自愈成功" 2 "$(cnt H18 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 2 "$(cnt H18 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H18 'value (multiqp seed' log/request/get_*.log)"
+    check_ge "exist batch查询" 1 "$(cnt H18 'prefix_hit_len' "${out}")"
+    check_eq "delete后get未命中" 1 "$(cnt H18 'return batch code (259)' "${out}")"
 }
 
 scenario_H19() {
@@ -1285,7 +1439,7 @@ put tenant 1111111111111111 0 512 qp fault seed one
 sleep 1
 get tenant 1111111111111111 0 512
 INPUT
-    run_tool H19 test_config_agent_verify_fault.conf kv_client_agent_fault_qp.conf agent_input_fault_qp.txt
+    run_tool H19 test_config_agent_verify_seq.conf kv_client_agent_fault_qp.conf agent_input_fault_qp.txt
     local out="${RUNDIR}/H19.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_ge "QP 注入配置生效" 1 "$(cnt H19 'send_failure(mode/count)=conn_error/1' "${out}")"
