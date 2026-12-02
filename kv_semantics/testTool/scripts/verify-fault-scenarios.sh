@@ -34,6 +34,8 @@
 #   H17 fault_multi_link    4 端点全注故障：跨 4 条链路换链×3 + 4 组独立恢复
 #   H18 fault_multi_qp      1 组 3 通道（qp_num=3）：组内换链自愈
 #   H19 fault_qp_send      QP 级 Send 注入（conn_error）：传输层错误→FAILOVER 换链
+#   B1  batch_ops          batch 操作覆盖（put/get/exist/delete 四种 batch 格式正交）
+#   B2  batch_fault        batch entry 级故障注入（多 entry 批 RA→换链自愈）
 #   R1  fault_lifecycle     双链路逐步断开→全断→恢复（正常→故障→恢复全流程 + 恢复耗时）
 #   R2  fault_cycle         三轮故障-恢复循环（script 驱动，验证状态重置可重复性）
 #   R3  fault_backoff       恢复退避递增 100→200→400ms（create_failure×3 + 重建成功）
@@ -89,7 +91,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- 场景过滤 ----
-ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 R1 R2 R3 R4 P1 P2 L1 V1 N1 N2 I1 I2 S1 S2 S3"
+ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 B1 B2 R1 R2 R3 R4 P1 P2 L1 V1 N1 N2 I1 I2 S1 S2 S3"
 if [ -n "${ONLY}" ]; then
     FILTERED=""
     for tag in $(echo "${ONLY}" | tr ',' ' '); do
@@ -1451,6 +1453,105 @@ INPUT
 }
 
 # ============================================================================
+# B 系列：batch 与非 batch 操作正交覆盖（put/get/exist/delete 四种 batch 格式）
+# ============================================================================
+
+scenario_B1() {
+    echo "===== 场景 B1：batch 操作覆盖（put/get/exist/delete 四种 batch 格式）====="
+    # 覆盖 input readme 的全部 batch 格式：
+    #   put batch（多 entry 写）/ get batch（多 entry 读）/
+    #   exist batch（多 key 查询）/ delete batch（多 key 删除）
+    # 与其他场景的单 key 格式形成 batch vs 非 batch 的正交验证。
+    cat > conf/kv_client_agent_batch.conf <<'CONF'
+client.client_id=testtool-agent-batch
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+CONF
+    cat > input/agent_input_batch.txt <<'INPUT'
+put batch ns=tenant
+1111111111111111 0 512 batch put value one
+2222222222222222 0 512 batch put value two
+3333333333333333 0 512 batch put value three
+/batch
+sleep 1
+get batch ns=tenant
+1111111111111111 0 512
+2222222222222222 0 512
+3333333333333333 0 512
+/batch
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+3333333333333333
+/batch
+delete batch ns=tenant
+3333333333333333
+/batch
+sleep 1
+get tenant 3333333333333333 0 512
+INPUT
+    run_tool B1 test_config_agent_verify_seq.conf kv_client_agent_batch.conf agent_input_batch.txt
+    local out="${RUNDIR}/B1.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_ge "put batch 3 entry 全成功" 3 "$(cnt B1 'key code (0)' log/request/other_*.log)"
+    check_ge "get batch 3 entry 全命中" 3 "$(cnt B1 'key code (0)' log/request/get_*.log)"
+    check_ge "exist batch 3 key 全存在" 1 "$(cnt B1 'prefix_hit_len (3)' "${out}")"
+    check_eq "delete batch 后 get 未命中（259）" 1 "$(cnt B1 'key code (259)' "${out}")"
+    check_ge "get batch 值含种子串（3 entry）" 3 "$(occ B1 'value (batch put value' log/request/get_*.log)"
+    check_eq "store 文件数=2（3 put - 1 delete）" 2 "$(store_n)"
+}
+
+scenario_B2() {
+    echo "===== 场景 B2：batch entry 级故障注入（多 entry 批 RA→换链自愈）====="
+    # put batch（3 entry）注入 entry RA → 分类 RA 裁决 → FAILOVER 换链
+    # → 重试成功（预算耗尽）→ 3 entry 全部写入。
+    # 验证 batch 路径的 entry 级错误处理与多 entry 批的自愈。
+    cat > conf/kv_client_agent_batch_fault.conf <<'CONF'
+client.client_id=testtool-agent-batch-fault
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.entry_codes=retry_advised
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+CONF
+    cat > input/agent_input_batch_fault.txt <<'INPUT'
+put batch ns=tenant
+1111111111111111 0 512 batch fault value one
+2222222222222222 0 512 batch fault value two
+3333333333333333 0 512 batch fault value three
+/batch
+sleep 1
+get batch ns=tenant
+1111111111111111 0 512
+2222222222222222 0 512
+3333333333333333 0 512
+/batch
+INPUT
+    run_tool B2 test_config_agent_verify_seq.conf kv_client_agent_batch_fault.conf agent_input_batch_fault.txt
+    local out="${RUNDIR}/B2.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_ge "entry RA 注入" 1 "$(cnt B2 'injected entry codes' "${out}")"
+    check_ge "分类器 RA 裁决" 1 "$(cnt B2 'category=2 retry_action=2' "${out}")"
+    check_ge "FAILOVER 排定" 1 "$(cnt B2 'FAILOVER scheduled' "${out}")"
+    check_ge "换链执行" 1 "$(cnt B2 'failover ch_id=' "${out}")"
+    check_ge "put batch 自愈（3 entry 全成功）" 3 "$(cnt B2 'key code (0)' log/request/other_*.log)"
+    check_ge "get batch 3 entry 全命中" 3 "$(cnt B2 'key code (0)' log/request/get_*.log)"
+    check_ge "get batch 值含种子串" 3 "$(occ B2 'value (batch fault value' log/request/get_*.log)"
+}
+
+# ============================================================================
 # R 系列：故障正交全流程验证（正常→故障→恢复生命周期 + 时间指标 + metrics）
 # ============================================================================
 
@@ -1729,8 +1830,9 @@ exist batch ns=tenant
 /batch
 delete tenant 3333333333333333
 get tenant 3333333333333333 0 512
+sleep 1
 INPUT
-    run_tool P1 test_config_agent_verify_fault.conf kv_client_agent_fault_p1.conf agent_input_fault_p1.txt
+    run_tool P1 test_config_agent_verify_seq.conf kv_client_agent_fault_p1.conf agent_input_fault_p1.txt
     local out="${RUNDIR}/P1.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     check_eq "3 通道建立（qp_num=3）" 1 "$(cnt P1 'AddGroup OK endpoint=127.0.0.1 qp_num=3' "${out}")"
@@ -1780,7 +1882,7 @@ exist batch ns=tenant
 delete tenant 2222222222222222
 get tenant 2222222222222222 0 512
 INPUT
-    run_tool P2 test_config_agent_verify_fault.conf kv_client_agent_fault_p2.conf agent_input_fault_p2.txt
+    run_tool P2 test_config_agent_verify_seq.conf kv_client_agent_fault_p2.conf agent_input_fault_p2.txt
     local out="${RUNDIR}/P2.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     # 组合故障证据：BUSY + write_fault 两种注入（2 put × script 循环 = 各 2 次）
@@ -2307,6 +2409,8 @@ for tag in ${FILTERED}; do
         H17) scenario_H17 ;;
         H18) scenario_H18 ;;
         H19) scenario_H19 ;;
+        B1)  scenario_B1 ;;
+        B2)  scenario_B2 ;;
         R1)  scenario_R1 ;;
         R2)  scenario_R2 ;;
         R3)  scenario_R3 ;;
