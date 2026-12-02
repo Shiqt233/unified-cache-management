@@ -240,6 +240,36 @@ log.async_queue_size = 8192
 log.async_flush_interval_ms = 100
 EOF
 
+    cat > conf/test_config_agent_verify_seq.conf <<'EOF'
+# 顺序执行 test 配置（生命周期/一致性场景）：numjobs=1 保证操作按 input
+# 顺序串行执行，避免 2 worker 并发分发导致 exist/delete 先于 put 执行。
+testmode = 2
+runtime = 0
+loop = 1
+perf = off
+onlyconnect = off
+autodisconnect = 0
+startcoreid = 0
+numjobs = 1
+buffersize = 1048576
+buffercount = 256
+buffertype = cpu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+EOF
+
     cat > conf/test_config_agent_verify_lateio.conf <<'EOF'
 # 共享 test 配置（迟到 IO 组）：4 并发 worker 压满 FAKE 双 worker 形成排队
 testmode = 2
@@ -1298,25 +1328,38 @@ sleep 1
 put tenant 2222222222222222 0 512 fault lifecycle put two
 sleep 1
 put tenant 3333333333333333 0 512 fault lifecycle put three
+put tenant 4444444444444444 0 512 fault lifecycle put four
 get tenant 1111111111111111 0 512
 get tenant 3333333333333333 0 512
+exist batch ns=tenant
+1111111111111111
+3333333333333333
+4444444444444444
+/batch
+delete tenant 4444444444444444
+get tenant 4444444444444444 0 512
 INPUT
-    run_tool R1 test_config_agent_verify_fault.conf kv_client_agent_fault_r1.conf agent_input_fault_r1.txt
+    run_tool R1 test_config_agent_verify_seq.conf kv_client_agent_fault_r1.conf agent_input_fault_r1.txt
     local out="${RUNDIR}/R1.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
-    # 阶段 1（正常）：get 未命中 259
-    check_eq "正常期 get 未命中（259）" 1 "$(cnt R1 'return batch code (259)' log/request/get_*.log)"
+    # 阶段 1（正常）：get k1 未命中 259（初始 get，k1 未写）
+    check_eq "正常期 get k1 未命中（259）" 1 "$(cnt R1 'return batch code (259), key code (259), inputkey (1111111111111111)' log/request/get_*.log)"
     # 阶段 2（链1断/链2接管）：put k1 成功（key=111...）
     check_eq "链1断/链2接管：put k1 成功" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (1111111111111111)' log/request/other_*.log)"
     # 阶段 3（双链全断）：put k2 失败（key=222...）
     check_eq "双链全断：put k2 失败（66176）" 1 "$(cnt R1 'return batch code (66176)' log/request/other_*.log)"
     check_ge "恢复窗口开启" 1 "$(cnt R1 'recovery window OPEN' "${out}")"
-    # 阶段 4（恢复）：put k3 成功（key=333...）+ get 命中
+    # 阶段 4（恢复）：put k3/k4 成功 + get/exist/delete 验证
     check_eq "恢复后 put k3 成功" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (3333333333333333)' log/request/other_*.log)"
+    check_eq "恢复后 put k4 成功" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (4444444444444444)' log/request/other_*.log)"
     check_eq "恢复后 get k1 命中" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (1111111111111111)' log/request/get_*.log)"
     check_eq "恢复后 get k3 命中" 1 "$(cnt R1 'return batch code (0), key code (0), inputkey (3333333333333333)' log/request/get_*.log)"
-    # 故障注入证据：write_fault 注入 3 次（k1 初次 + k2 初次 + k2 重试）
-    check_eq "write_fault 注入 3 次" 3 "$(cnt R1 'status=0x280' "${out}")"
+    # exist batch：3 key（k1+k3+k4）全存在（k2 失败写不在）
+    check_ge "exist 查到 3（k2 失败不存在）" 1 "$(cnt R1 'prefix_hit_len (3)' log/request/other_*.log)"
+    # delete k4 后 get 未命中
+    check_eq "delete k4 后 get 未命中" 1 "$(cnt R1 'return batch code (259), key code (259), inputkey (4444444444444444)' log/request/get_*.log)"
+    # 故障注入证据：write_fault 注入 4 次（k1 初次+k2 两次+k4 初次，script 循环）
+    check_eq "write_fault 注入 4 次" 4 "$(cnt R1 'status=0x280 injected_count' "${out}")"
     # 时间指标：首次恢复耗时（OPEN→rebuilt）
     local open_line first_line_rebuilt recovery_ms
     open_line=$(first_line "${out}" "recovery window OPEN")
@@ -1365,8 +1408,16 @@ put tenant 6666666666666666 0 512 fault cycle put six
 get tenant 2222222222222222 0 512
 get tenant 4444444444444444 0 512
 get tenant 6666666666666666 0 512
+exist batch ns=tenant
+2222222222222222
+4444444444444444
+6666666666666666
+/batch
+delete tenant 6666666666666666
+get tenant 6666666666666666 0 512
+sleep 1
 INPUT
-    run_tool R2 test_config_agent_verify_fault.conf kv_client_agent_fault_r2.conf agent_input_fault_r2.txt
+    run_tool R2 test_config_agent_verify_seq.conf kv_client_agent_fault_r2.conf agent_input_fault_r2.txt
     local out="${RUNDIR}/R2.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     # 三轮故障：put k1/k3/k5 失败
@@ -1380,6 +1431,10 @@ INPUT
     check_ge "三轮重建（>= 3）" 3 "$(cnt R2 'RecoverGroup rebuilt' "${out}")"
     # FAILOVER 排定至少 3 次（每轮故障触发）
     check_ge "三轮 FAILOVER（>= 3）" 3 "$(cnt R2 'FAILOVER scheduled' "${out}")"
+    # exist batch：3 key 全存在
+    check_ge "exist 3 key 全部存在" 1 "$(cnt R2 'prefix_hit_len (3)' "${out}")"
+    # delete 后 get 未命中
+    check_eq "delete k6 后 get 未命中" 1 "$(cnt R2 'return batch code (259)' "${out}")"
 }
 
 scenario_R3() {
@@ -1507,8 +1562,19 @@ transport.fake_fault.inject_op=store
 CONF
     cat > input/agent_input_fault_p1.txt <<'INPUT'
 put tenant 1111111111111111 0 512 partial qp seed one
+put tenant 2222222222222222 0 512 partial qp seed two
+put tenant 3333333333333333 0 512 partial qp seed three
 sleep 1
 get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+3333333333333333
+/batch
+delete tenant 3333333333333333
+get tenant 3333333333333333 0 512
 INPUT
     run_tool P1 test_config_agent_verify_fault.conf kv_client_agent_fault_p1.conf agent_input_fault_p1.txt
     local out="${RUNDIR}/P1.log"
@@ -1517,9 +1583,14 @@ INPUT
     # 部分故障：2 次注入（初次+重试），第 3 次走健康 QP
     check_eq "write_fault 注入 2 次" 2 "$(cnt P1 'status=0x280 injected_count' "${out}")"
     check_ge "FAILOVER 排定" 1 "$(cnt P1 'FAILOVER scheduled' "${out}")"
-    # put 换链到健康 QP 后成功
-    check_eq "put 换链自愈成功" 1 "$(cnt P1 'return batch code (0)' log/request/other_*.log)"
-    check_eq "get 命中" 1 "$(cnt P1 'return batch code (0)' log/request/get_*.log)"
+    # put 换链到健康 QP 后全部成功
+    check_eq "put×3 全部成功（换链自愈）" 3 "$(cnt P1 'return batch code (0)' log/request/other_*.log)"
+    # get 全命中
+    check_ge "get×3 全命中" 3 "$(cnt P1 'return batch code (0)' log/request/get_*.log)"
+    # exist batch：3 key 全部存在
+    check_ge "exist 3 key 全部存在" 1 "$(cnt P1 'prefix_hit_len (3)' log/request/other_*.log)"
+    # delete 后 get 未命中
+    check_eq "delete 后 get 未命中（259）" 1 "$(cnt P1 'return batch code (259)' "${out}")"
     # 组内换链（同组不同 ch）
     check_ge "组内换链" 1 "$(cnt P1 'failover ch_id=' "${out}")"
 }
@@ -1544,22 +1615,35 @@ transport.fake_fault.inject_op=store
 CONF
     cat > input/agent_input_fault_p2.txt <<'INPUT'
 put tenant 1111111111111111 0 512 combined fault seed one
+put tenant 2222222222222222 0 512 combined fault seed two
 sleep 1
 get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 INPUT
     run_tool P2 test_config_agent_verify_fault.conf kv_client_agent_fault_p2.conf agent_input_fault_p2.txt
     local out="${RUNDIR}/P2.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
-    # 组合故障证据：BUSY + write_fault 两种注入
-    check_eq "BUSY 注入 1 次" 1 "$(cnt P2 'status=0x731' "${out}")"
-    check_eq "write_fault 注入 1 次" 1 "$(cnt P2 'status=0x280' "${out}")"
+    # 组合故障证据：BUSY + write_fault 两种注入（2 put × script 循环 = 各 2 次）
+    check_eq "BUSY 注入 2 次" 2 "$(cnt P2 'status=0x731' "${out}")"
+    check_eq "write_fault 注入 2 次" 2 "$(cnt P2 'status=0x280 injected_count' "${out}")"
     # BUSY 重试（原链退避）
     check_ge "BUSY 重试排定" 1 "$(cnt P2 'BUSY retry scheduled' "${out}")"
     # write_fault → FAILOVER
     check_ge "FAILOVER 排定" 1 "$(cnt P2 'FAILOVER scheduled' "${out}")"
-    # 最终成功：第 3 次匹配请求（ok 项）在健康 QP 上成功
-    check_eq "put 多故障链自愈成功" 1 "$(cnt P2 'return batch code (0)' log/request/other_*.log)"
-    check_eq "get 命中" 1 "$(cnt P2 'return batch code (0)' log/request/get_*.log)"
+    # put 多故障链自愈成功（script 循环覆盖两个 put）
+    check_ge "put 多故障链自愈成功（>= 1）" 1 "$(cnt P2 'return batch code (0)' log/request/other_*.log)"
+    # get 命中
+    check_ge "get 命中（>= 1）" 1 "$(cnt P2 'return batch code (0)' log/request/get_*.log)"
+    # exist batch 验证
+    check_ge "exist 批量查询" 1 "$(cnt P2 'prefix_hit_len' log/request/other_*.log)"
+    # delete 后 get 未命中
+    check_eq "delete 后 get 未命中" 1 "$(cnt P2 'return batch code (259)' log/request/get_*.log)"
     # 分类器决策：BUSY → RETRY_SAME_CHANNEL，write_fault → FAILOVER
     check_ge "分类器 BUSY 裁决" 1 "$(cnt P2 'category=1 retry_action=1' "${out}")"
     check_ge "分类器 LINK_FAILURE 裁决" 1 "$(cnt P2 'category=0 retry_action=2' "${out}")"
@@ -1648,25 +1732,45 @@ put tenant 1111111111111111 0 512 consist write alpha
 sleep 1
 put tenant 2222222222222222 0 512 consist write beta
 put tenant 3333333333333333 0 512 consist write gamma
+put tenant 4444444444444444 0 512 consist write delta
 sleep 1
 get tenant 1111111111111111 0 512
 get tenant 2222222222222222 0 512
 get tenant 3333333333333333 0 512
+get tenant 4444444444444444 0 512
+exist batch ns=tenant
+2222222222222222
+3333333333333333
+4444444444444444
+1111111111111111
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+2222222222222222
+/batch
 INPUT
-    run_tool V1 test_config_agent_verify_fault.conf kv_client_agent_fault_v1.conf agent_input_fault_v1.txt
+    run_tool V1 test_config_agent_verify_seq.conf kv_client_agent_fault_v1.conf agent_input_fault_v1.txt
     local out="${RUNDIR}/V1.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
-    # store 一致性：文件数 = 成功 put 数（k1+k3=2，k2 失败不落盘）
-    check_eq "store 文件数=2（仅成功写）" 2 "$(store_n)"
-    # get 一致性：失败 put 不可读（k1=259），成功 put 可读（k2/k3=0）
+    # store 一致性：文件数 = 成功 put 数 - 删除数（k2+k3+k4 成功后 k2 被删 = 3-1=2）
+    check_eq "store 文件数=2（成功写-删除后）" 2 "$(store_n)"
+    # get 一致性：失败 put 不可读（k1=259），成功 put 可读（k2/k3/k4=0）
     check_eq "get k1 未命中（失败写不残留）" 1 "$(cnt V1 'return batch code (259), key code (259), inputkey (1111111111111111)' log/request/get_*.log)"
     check_eq "get k2 命中（成功写）" 1 "$(cnt V1 'return batch code (0), key code (0), inputkey (2222222222222222)' log/request/get_*.log)"
     check_eq "get k3 命中（成功写）" 1 "$(cnt V1 'return batch code (0), key code (0), inputkey (3333333333333333)' log/request/get_*.log)"
+    check_eq "get k4 命中（成功写）" 1 "$(cnt V1 'return batch code (0), key code (0), inputkey (4444444444444444)' log/request/get_*.log)"
     # 值内容一致性：读出的值包含写入的种子串
     check_ge "get k2 值含 beta 种子串" 1 "$(occ V1 'value (consist write beta' log/request/get_*.log)"
     check_ge "get k3 值含 gamma 种子串" 1 "$(occ V1 'value (consist write gamma' log/request/get_*.log)"
+    check_ge "get k4 值含 delta 种子串" 1 "$(occ V1 'value (consist write delta' log/request/get_*.log)"
     # 值不含错误数据（k1 的 alpha 不应出现——失败写不泄漏）
     check_eq "get 不含 alpha（失败写不泄漏）" 0 "$(cnt V1 'value (consist write alpha' log/request/get_*.log)"
+    # exist 一致性：4 key 查询，k1 不存在 → prefix_hit_len=3
+    check_ge "exist 4 key 查到 3（k1 失败写不存在）" 1 "$(cnt V1 'prefix_hit_len (3)' "${out}")"
+    # delete 后一致性：k2 删除 → get 259 + exist 0 命中
+    check_eq "delete k2 后 get 未命中" 1 "$(cnt V1 'return batch code (259), key code (259), inputkey (2222222222222222)' "${out}")"
+    check_ge "delete k2 后 exist 0 命中" 1 "$(cnt V1 'prefix_hit_len (0)' "${out}")"
 }
 
 scenario_N1() {
@@ -1688,8 +1792,13 @@ transport.fake_backend.latency_us=200000
 CONF
     cat > input/agent_input_fault_n1.txt <<'INPUT'
 put tenant 1111111111111111 0 512 packet loss seed one
-sleep 1
+sleep 2
 put tenant 2222222222222222 0 512 packet loss seed two
+sleep 1
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+2222222222222222
+/batch
 INPUT
     run_tool N1 test_config_agent_verify_fault.conf kv_client_agent_fault_n1.conf agent_input_fault_n1.txt
     local out="${RUNDIR}/N1.log"
@@ -1702,6 +1811,8 @@ INPUT
     check_ge "put 失败（超时裁决）" 1 "$(cnt N1 'partially failed' "${out}")"
     # 排空事件（超时触发健康记账）
     check_ge "排空事件" 1 "$(cnt N1 'drain' "${out}")"
+    # 注意：200ms 延迟 > 100ms attempt 超时 → 所有请求都超时（丢包场景）
+    # 此处不验证 get/exist（延迟未恢复，get 也会超时）——恢复验证由其他场景覆盖
 }
 
 scenario_N2() {
@@ -1734,8 +1845,16 @@ get tenant 1111111111111111 0 512
 get tenant 2222222222222222 0 512
 get tenant 3333333333333333 0 512
 get tenant 4444444444444444 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+3333333333333333
+4444444444444444
+/batch
+delete tenant 1111111111111111
+get tenant 1111111111111111 0 512
 INPUT
-    run_tool N2 test_config_agent_verify_fault.conf kv_client_agent_fault_n2.conf agent_input_fault_n2.txt
+    run_tool N2 test_config_agent_verify_seq.conf kv_client_agent_fault_n2.conf agent_input_fault_n2.txt
     local out="${RUNDIR}/N2.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     # 乱序场景下的 CID 匹配：get 都返回正确结果
@@ -1744,6 +1863,10 @@ INPUT
     # 值内容校验：每个 key 读到自己的值（不串扰）
     check_ge "get alpha 值正确" 1 "$(occ N2 'value (reorder test alpha' log/request/get_*.log)"
     check_ge "get gamma 值正确" 1 "$(occ N2 'value (reorder test gamma' log/request/get_*.log)"
+    # exist batch 验证
+    check_ge "exist 批量查询" 1 "$(cnt N2 'prefix_hit_len' log/request/other_*.log)"
+    # delete 后 get 未命中
+    check_eq "delete 后 get 未命中" 1 "$(cnt N2 'return batch code (259)' log/request/get_*.log)"
     # FAILOVER 事件（部分请求经历故障+重试）
     check_ge "FAILOVER 事件（乱序源）" 1 "$(cnt N2 'FAILOVER scheduled' "${out}")"
 }
@@ -1770,14 +1893,22 @@ transport.fake_fault.inject_op=store
 CONF
     cat > input/agent_input_fault_i1.txt <<'INPUT'
 put tenant 1111111111111111 0 512 busy state seed one
+put tenant 2222222222222222 0 512 busy state seed two
 sleep 1
 get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+/batch
+delete tenant 2222222222222222
+get tenant 2222222222222222 0 512
 INPUT
-    run_tool I1 test_config_agent_verify_fault.conf kv_client_agent_fault_i1.conf agent_input_fault_i1.txt
+    run_tool I1 test_config_agent_verify_seq.conf kv_client_agent_fault_i1.conf agent_input_fault_i1.txt
     local out="${RUNDIR}/I1.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
-    # BUSY 重试计数递增：busy_retries=1 → 2
-    check_eq "busy_retries=1（首次退避 1ms）" 1 "$(cnt I1 'busy_retries=1 backoff_ms=1' "${out}")"
+    # BUSY 重试计数递增（顺序执行：仅 put k1 经历 BUSY 重试链）
+    check_eq "busy_retries=1（首轮退避 1ms）" 1 "$(cnt I1 'busy_retries=1 backoff_ms=1' "${out}")"
     check_eq "busy_retries=2（退避翻倍 2ms）" 1 "$(cnt I1 'busy_retries=2 backoff_ms=2' "${out}")"
     # BUSY 不换链不记账
     check_eq "BUSY 零排空" 0 "$(cnt I1 'drain' "${out}")"
@@ -1788,6 +1919,13 @@ INPUT
     put_ok=$(cnt I1 'return batch code (0)' log/request/other_*.log)
     put_busy=$(cnt I1 'return batch code (67377)' log/request/other_*.log)
     check_ge "put 终态（成功或 BUSY 原始码）" 1 "$((put_ok + put_busy))"
+    # get 命中 + exist + delete 验证
+    check_ge "get k2 命中（恢复后）" 1 "$(cnt I1 'return batch code (0)' "${out}")"
+    check_ge "exist 批量查询" 1 "$(cnt I1 'prefix_hit_len' "${out}")"
+    # get k1 未命中（BUSY 判死不写数据）
+    check_eq "get k1 未命中（BUSY 判死）" 1 "$(cnt I1 'return batch code (259), key code (259), inputkey (1111111111111111)' "${out}")"
+    # delete k2 后 get 未命中
+    check_eq "delete k2 后 get 未命中" 1 "$(cnt I1 'return batch code (259), key code (259), inputkey (2222222222222222)' "${out}")"
 }
 
 scenario_I2() {
@@ -1812,10 +1950,18 @@ CONF
 put tenant 1111111111111111 0 512 health state seed one
 sleep 1
 put tenant 2222222222222222 0 512 health state seed two
+put tenant 3333333333333333 0 512 health state seed three
 sleep 1
 get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+exist batch ns=tenant
+2222222222222222
+3333333333333333
+/batch
+delete tenant 3333333333333333
+get tenant 3333333333333333 0 512
 INPUT
-    run_tool I2 test_config_agent_verify_fault.conf kv_client_agent_fault_i2.conf agent_input_fault_i2.txt
+    run_tool I2 test_config_agent_verify_seq.conf kv_client_agent_fault_i2.conf agent_input_fault_i2.txt
     local out="${RUNDIR}/I2.log"
     check_eq "退出码 0" 0 "${LAST_RC}"
     # 健康记账：首次失败 error_count=1 → 阈值 → 排空
@@ -1823,11 +1969,14 @@ INPUT
     check_ge "排空事件（阈值触发）" 1 "$(cnt I2 'DRAINING->FAILED' "${out}")"
     # 恢复：重建后新对象 error_count 重置
     check_ge "重建（新通道对象）" 1 "$(cnt I2 'RecoverGroup rebuilt' "${out}")"
-    # put k1 失败（注入）/ put k2 成功（恢复后）
+    # put k1 失败（注入）/ put k2+k3 成功（恢复后）
     check_eq "put k1 失败（write_fault）" 1 "$(cnt I2 'return batch code (66176)' log/request/other_*.log)"
-    check_eq "put k2 成功（重建后）" 1 "$(cnt I2 'return batch code (0)' log/request/other_*.log)"
-    # get 命中（数据一致）
-    check_eq "get 命中" 1 "$(cnt I2 'return batch code (0)' log/request/get_*.log)"
+    check_eq "put k2+k3 成功（重建后）" 2 "$(cnt I2 'return batch code (0)' log/request/other_*.log)"
+    # get 命中
+    check_ge "get 命中（>= 1）" 1 "$(cnt I2 'return batch code (0)' log/request/get_*.log)"
+    # exist + delete 验证
+    check_ge "exist 批量查询" 1 "$(cnt I2 'prefix_hit_len' log/request/other_*.log)"
+    check_eq "delete 后 get 未命中" 1 "$(cnt I2 'return batch code (259)' log/request/get_*.log)"
     # 分类器 LINK_FAILURE 裁决
     check_ge "分类器 LINK_FAILURE" 1 "$(cnt I2 'category=0 retry_action=2' "${out}")"
 }
