@@ -61,6 +61,11 @@ public:
     std::atomic<int> createCount{0};
     std::atomic<int> deleteCount{0};
     std::atomic<int> sendCallCount{0};
+    // QP 级 Send 失败注入：设为非 OK 状态后 Send 按该状态失败（模拟 SQ 满/
+    // QP ERROR 等传输层错误——与 CQE 级注入走完全不同的客户端错误路径）。
+    Status sendStatus{Status::OK()};
+
+    void SetSendStatus(const Status& status) { sendStatus = status; }
 
     Status CreateConnection(const std::string&, const std::string&, uint32_t, uint32_t qpNum,
                             uint32_t, std::vector<ConnectionHandle>& handles) override
@@ -84,6 +89,7 @@ public:
                              uint32_t) override
     {
         sendCallCount.fetch_add(1);
+        if (!sendStatus.ok()) { return std::vector<Status>(batches.size(), sendStatus); }
         // 默认逐 batch 返回 OK（发送同步成功）；响应内容仍由测试写 CQE 控制。
         return std::vector<Status>(batches.size(), Status::OK());
     }
@@ -824,6 +830,84 @@ TEST_F(TransportTaskExecutorRetryTest, PollReturnsTrueAfterRetryExhaustion)
     // 再次 Poll：非 INFLIGHT 路径（模拟 CompletionLoop 下一轮迭代）。
     // 修复前返回 false（bug）；修复后返回 Done()=true。
     EXPECT_TRUE(executor_->Poll(task));
+}
+
+// ─── QP 级 Send 失败：与 CQE 级注入走不同错误路径 ───
+
+// QP 级 CONNECTION_ERROR（QP ERROR 状态）→ ErrorClassifier 分类 LINK_FAILURE
+// → ReportFailure 记账 → RouteSubBatchFailure FAILOVER 换链。
+// 与 CQE 级注入的差异：错误来自 Send 返回值（传输层），不经过 flag buffer。
+TEST_F(TransportTaskExecutorRetryTest, SendFailureConnErrorClassifiedAsLinkFailure)
+{
+    SetupEnvironment(2, 1, 0, 1);  // 2 组，failover 预算 1
+    auto task = MakeInFlightTask();
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+    auto channel = sb.channel;
+    auto errorCountBefore = channel->GetErrorCount();
+
+    // QP 级注入：Send 返回 CONNECTION_ERROR（模拟 QP 进入 ERROR 状态）
+    dynamic_cast<ScriptedSendProvider*>(provider_.get())
+        ->SetSendStatus(Status::Error(StatusCode::CONNECTION_ERROR, "QP is in ERROR state"));
+
+    // 构造 SendIoBatch（provider 桩不消费内容，只需非空容器驱动循环）
+    TransProvider::SendIoBatch batch{};
+    std::vector<TransProvider::SendIoBatch> ioBatches{batch};
+
+    executor_->SendSubBatchBuffers(*task->subBatchContexts, ioBatches, *task);
+
+    // Send 失败 → 分类 LINK_FAILURE → 健康记账 + FAILOVER 挂起
+    EXPECT_EQ(channel->GetErrorCount(), errorCountBefore + 1);
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::LINK_FAILURE);
+    EXPECT_EQ(sb.status.code, StatusCode::CONNECTION_ERROR);
+    EXPECT_EQ(sb.state, TransportSubBatchState::PENDING);  // 终态前标记（非 COMPLETED）
+}
+
+// QP 级 RESOURCE_BUSY（本地 SQ 满）→ 分类器排除项（"本地 busy 非远端 busy"）
+// → 不挂 BUSY 重试、不记链路失败——与 CQE_RESOURCE_BUSY（0x731 远端 busy）路径不同。
+TEST_F(TransportTaskExecutorRetryTest, SendFailureResourceBusyIsLocalNotRemoteBusy)
+{
+    SetupEnvironment(1, 1, 1, 0);  // busy 预算 1（但本地 busy 不消耗预算）
+    auto task = MakeInFlightTask();
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+    auto channel = sb.channel;
+
+    dynamic_cast<ScriptedSendProvider*>(provider_.get())
+        ->SetSendStatus(Status::Error(StatusCode::RESOURCE_BUSY, "SQ is full"));
+
+    TransProvider::SendIoBatch batch{};
+    std::vector<TransProvider::SendIoBatch> ioBatches{batch};
+
+    executor_->SendSubBatchBuffers(*task->subBatchContexts, ioBatches, *task);
+
+    // 本地 busy：不挂 BUSY 重试（远端 busy 才走 BUSY），不记链路失败
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::NONE);
+    EXPECT_EQ(channel->GetErrorCount(), 0);
+    EXPECT_EQ(sb.status.code, StatusCode::RESOURCE_BUSY);
+    EXPECT_EQ(sb.busyRetries, 0u);  // BUSY 预算未消耗
+}
+
+// QP 级 INTERNAL_ERROR（本地执行错误）→ 分类 APPLICATION → 不重试直接终态。
+TEST_F(TransportTaskExecutorRetryTest, SendFailureInternalErrorNoRetry)
+{
+    SetupEnvironment(1, 1, 0, 1);
+    auto task = MakeInFlightTask();
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+
+    dynamic_cast<ScriptedSendProvider*>(provider_.get())
+        ->SetSendStatus(Status::Error(StatusCode::INTERNAL_ERROR, "local execution error"));
+
+    TransProvider::SendIoBatch batch{};
+    std::vector<TransProvider::SendIoBatch> ioBatches{batch};
+
+    executor_->SendSubBatchBuffers(*task->subBatchContexts, ioBatches, *task);
+
+    // APPLICATION 级错误：不挂起重试（NONE），不记链路失败
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::NONE);
+    EXPECT_EQ(sb.status.code, StatusCode::INTERNAL_ERROR);
+    EXPECT_EQ(sb.state, TransportSubBatchState::COMPLETED);  // 直接终态
 }
 
 }  // namespace kv::test

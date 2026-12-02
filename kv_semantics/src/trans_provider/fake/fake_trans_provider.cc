@@ -364,6 +364,24 @@ std::string CqeStatusText(std::uint16_t status, bool entryInjection)
     return text.str();
 }
 
+// QP 级 Send 故障注入的模式 → Status 映射
+Status MakeSendFaultStatus(const std::string& mode)
+{
+    if (mode == "busy") {
+        return Status::Error(StatusCode::RESOURCE_BUSY, "fake QP send queue is full");
+    }
+    if (mode == "conn_error") {
+        return Status::Error(StatusCode::CONNECTION_ERROR, "fake QP is in ERROR state");
+    }
+    if (mode == "io_error") {
+        return Status::Error(StatusCode::IO_ERROR, "fake verbs layer IO error");
+    }
+    if (mode == "internal") {
+        return Status::Error(StatusCode::INTERNAL_ERROR, "fake local execution error");
+    }
+    return Status::Error(StatusCode::INVALID_ARGUMENT, "unknown fake send fault mode: " + mode);
+}
+
 bool OpEnabled(const FakeTransProviderConfig& config, KvOpcode opcode)
 {
     switch (opcode) {
@@ -510,6 +528,12 @@ FakeTransProviderConfig MakeFakeTransProviderConfig(const TransportConfig& confi
     if (!createSkip.empty()) { fakeConfig.createFailureSkip = std::stoll(createSkip); }
     const auto createCount = read("fake_fault.create_failure_count");
     if (!createCount.empty()) { fakeConfig.createFailureCount = std::stoll(createCount); }
+    const auto sendFaultMode = read("fake_fault.send_failure");
+    if (!sendFaultMode.empty() && sendFaultMode != "off") {
+        fakeConfig.sendFaultMode = ToFaultLower(sendFaultMode);
+    }
+    const auto sendFaultCount = read("fake_fault.send_failure_count");
+    if (!sendFaultCount.empty()) { fakeConfig.sendFaultCount = std::stoll(sendFaultCount); }
     return fakeConfig;
 }
 
@@ -524,15 +548,17 @@ FakeTransProvider::FakeTransProvider(FakeTransProviderConfig config)
     }
     // 注入配置摘要：仅在配置了任一注入旋钮时输出（不注入时零新增日志）
     if (config_.cqeStatus != 0 || !config_.entryCodes.empty() || !config_.script.empty() ||
-        config_.createFailureCount > 0) {
+        config_.createFailureCount > 0 || !config_.sendFaultMode.empty()) {
         KV_INFO(
             "Fake provider fault injection enabled: cqe_status={} entry_codes=[{}] "
             "inject_count={} script=[{}] create_failure(skip/count)={}/{} "
-            "inject_op(store/load/delete/query)={}/{}/{}/{}",
+            "inject_op(store/load/delete/query)={}/{}/{}/{} "
+            "send_failure(mode/count)={}/{}",
             CqeStatusText(config_.cqeStatus, !config_.entryCodes.empty()),
             EntryCodesText(config_.entryCodes), config_.injectCount, ScriptText(config_.script),
             config_.createFailureSkip, config_.createFailureCount, config_.injectStore,
-            config_.injectLoad, config_.injectDelete, config_.injectQuery);
+            config_.injectLoad, config_.injectDelete, config_.injectQuery,
+            config_.sendFaultMode.empty() ? "off" : config_.sendFaultMode, config_.sendFaultCount);
     }
     if (SetupDeviceRuntime().ok()) { trans_ = device_.MakeTrans(); }
 }
@@ -541,6 +567,13 @@ bool FakeTransProvider::TakeInjectBudget()
 {
     if (config_.injectCount < 0) { return true; }
     return injectedCount_.fetch_add(1, std::memory_order_relaxed) < config_.injectCount;
+}
+
+bool FakeTransProvider::TakeSendFaultBudget()
+{
+    if (config_.sendFaultCount < 0) { return true; }
+    return sendFaultCalls_.fetch_add(1, std::memory_order_relaxed) <
+           static_cast<std::uint64_t>(config_.sendFaultCount);
 }
 
 FakeTransProvider::~FakeTransProvider() = default;
@@ -963,6 +996,17 @@ std::vector<Status> FakeTransProvider::Send(const std::vector<SendIoBatch>& ioBa
 {
     (void)kernelCount;
     (void)quietCount;
+    // QP 级注入：Send 阶段直接失败（请求不到达后端，客户端走传输层错误路径）
+    if (!config_.sendFaultMode.empty() && TakeSendFaultBudget()) {
+        const auto fault = MakeSendFaultStatus(config_.sendFaultMode);
+        const auto call = sendFaultCalls_.load(std::memory_order_relaxed);
+        KV_INFO(
+            "Fake provider injected QP send fault mode={} call={} batches={} code={} "
+            "message={}",
+            config_.sendFaultMode, call, ioBatches.size(), static_cast<int>(fault.code),
+            fault.message);
+        return std::vector<Status>(ioBatches.size(), fault);
+    }
     std::vector<Status> statuses;
     statuses.reserve(ioBatches.size());
     for (const auto& ioBatch : ioBatches) {

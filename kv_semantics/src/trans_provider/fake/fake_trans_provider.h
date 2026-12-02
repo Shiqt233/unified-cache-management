@@ -71,6 +71,13 @@ struct FakeTransProviderConfig {
     bool injectLoad{true};
     bool injectDelete{true};
     bool injectQuery{true};
+
+    // ---- QP 级注入：Send 阶段直接失败（请求不到达后端）----
+    // 模式：""=off | busy(SQ 满限流) | conn_error(QP ERROR) | io_error(verbs 层错误) |
+    //       internal(本地执行错误)
+    std::string sendFaultMode{};
+    // 注入预算：-1=全部 Send；>=0=仅前 N 次
+    std::int64_t sendFaultCount{-1};
 };
 
 class FakeTransProvider : public TransProvider {
@@ -120,6 +127,7 @@ private:
     void ProcessIoTask(IoTask& task);
 
     bool TakeInjectBudget();
+    bool TakeSendFaultBudget();
 
     bool StoreBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset, std::uint64_t addr,
                     std::uint32_t length);
@@ -148,6 +156,7 @@ private:
     std::atomic<std::int64_t> injectedCount_{0};
     std::atomic<std::uint64_t> scriptIndex_{0};
     std::atomic<std::uint64_t> createCalls_{0};
+    std::atomic<std::uint64_t> sendFaultCalls_{0};
 };
 
 // 从 TransportConfig.attrs 解析后端与注入旋钮。注入键（缺省全关）：
@@ -162,6 +171,10 @@ private:
 //                                      ra|no_retry|not_found|data_not_exist=entry 级
 //   fake_fault.create_failure_skip   = N（前 N 次建链正常，缺省 0）
 //   fake_fault.create_failure_count  = M（随后 M 次建链失败，缺省 0）
+//   fake_fault.send_failure          = busy|conn_error|io_error|internal|off（QP 级：
+//                                      Send 阶段直接失败，请求不到达后端；busy→SQ 满限流，
+//                                      conn_error→QP ERROR 换链，io_error→verbs 层错误不换链）
+//   fake_fault.send_failure_count    = N（-1=全部 Send 失败，缺省；N>=0 仅前 N 次）
 FakeTransProviderConfig MakeFakeTransProviderConfig(const TransportConfig& config);
 
 }  // namespace kv

@@ -76,7 +76,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- 场景过滤 ----
-ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 S1 S2 S3"
+ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 S1 S2 S3"
 if [ -n "${ONLY}" ]; then
     FILTERED=""
     for tag in $(echo "${ONLY}" | tr ',' ' '); do
@@ -1183,6 +1183,41 @@ EOF
     check_eq "get value 种子串" 1 "$(occ H18 'value (multiqp seed' log/request/get_*.log)"
 }
 
+scenario_H19() {
+    echo "===== 场景 H19：QP 级 send_failure=conn_error 注入（换链自愈）====="
+    # QP 级故障：Send 阶段直接失败（请求不到达后端，走传输层错误路径）。
+    # conn_error 模拟 QP 进入 ERROR 状态 → 分类 LINK_FAILURE → FAILOVER 换到
+    # 第二端点 → put 成功。与 CQE 级注入的差异：错误来自 Send 返回值而非
+    # flag buffer 响应。
+    cat > conf/kv_client_agent_fault_qp.conf <<CONF
+client.client_id=testtool-agent-fault-qp
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.fake_fault.send_failure=conn_error
+transport.fake_fault.send_failure_count=1
+CONF
+    cat > input/agent_input_fault_qp.txt <<'INPUT'
+put tenant 1111111111111111 0 512 qp fault seed one
+sleep 1
+get tenant 1111111111111111 0 512
+INPUT
+    run_tool H19 test_config_agent_verify_fault.conf kv_client_agent_fault_qp.conf agent_input_fault_qp.txt
+    local out="${RUNDIR}/H19.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_ge "QP 注入配置生效" 1 "$(cnt H19 'send_failure(mode/count)=conn_error/1' "${out}")"
+    check_eq "QP send 故障注入" 1 "$(cnt H19 'injected QP send fault mode=conn_error' "${out}")"
+    check_eq "FAILOVER 排定" 1 "$(cnt H19 'FAILOVER scheduled' "${out}")"
+    check_eq "put 换链自愈成功" 1 "$(cnt H19 '(put), ns (tenant), return batch code (0)' log/request/other_*.log)"
+    check_eq "get 命中" 1 "$(cnt H19 '(get), ns (tenant), return batch code (0)' log/request/get_*.log)"
+    check_ge "get value 种子串" 1 "$(occ H19 'value (qp fault seed' log/request/get_*.log)"
+}
+
 scenario_S1() {
     echo "===== 场景 S1：SOP 3 demo 全链路 IO（FAKE 适配，四操作判定表）====="
     # 配置：基于交付的 conf/demo_cpuio_kv_client.conf 唯一改动 provider_type CPU→FAKE；
@@ -1354,6 +1389,7 @@ for tag in ${FILTERED}; do
         H16) scenario_H16 ;;
         H17) scenario_H17 ;;
         H18) scenario_H18 ;;
+        H19) scenario_H19 ;;
         S1)  scenario_S1 ;;
         S2)  scenario_S2 ;;
         S3)  scenario_S3 ;;
