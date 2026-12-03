@@ -51,6 +51,10 @@
 #   lb-rr-qp             ROUND_ROBIN 多 QP 轮询均衡（qp_num=3，ch_id 均衡分发）
 #   lb-rr-endpoint       ROUND_ROBIN 多端点跨组轮询均衡（group_id 均衡）
 #   lb-least-loaded      LEAST_LOADED 并发分发（最少 inflight 优先选路）
+#   ll-qp3               LEAST_LOADED 多 QP（qp_num=3, 3 worker×80ms → 3 通道分发）
+#   ll-fault             LEAST_LOADED 故障后负载转移（2端点+故障+恢复再均衡）
+#   ll-scale8            LEAST_LOADED 8 端点大规模（4 worker×50ms → 多端点分发）
+#   ll-concurrent4       LEAST_LOADED 高并发 inflight 溢出（4QP×4worker×80ms）
 #   lb-failover-recover  故障后负载均衡恢复（ch0 排空→恢复→均衡恢复）
 #   spec-qp-width        QP 数量对均衡宽度影响（qp_num=4 宽分布，对比 LB1 的 3 QP）
 #   spec-queue-depth     maxInflightTasks 队列深度限流（浅队列+并发不失败）
@@ -101,7 +105,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- 场景过滤 ----
-ALL_TAGS="fake-path fake-latency fake-node fake-endpoint fake-threshold fake-lateio fake-lateio-drain fake-lateio-window inj-busy inj-ra inj-write-fault inj-unknown inj-mixed-entry inj-busy-exhaust inj-ra-exhaust inj-io-timeout inj-read-error inj-no-retry inj-key-miss inj-op-filter inj-recovery-loop inj-mixed-ops inj-script inj-create-fail inj-multi-link inj-multi-qp inj-qp-send batch-ops batch-fault recovery-lifecycle recovery-cycle recovery-backoff recovery-metrics partial-qp combined-fault stress-fault data-consistency network-loss network-reorder state-busy-retry state-health lb-rr-qp lb-rr-endpoint lb-least-loaded lb-failover-recover spec-qp-width spec-queue-depth spec-inflight scale-8-endpoint scale-16-channel scale-16-qp scale-8-fault sop-demo sop-disconnect sop-npu"
+ALL_TAGS="fake-path fake-latency fake-node fake-endpoint fake-threshold fake-lateio fake-lateio-drain fake-lateio-window inj-busy inj-ra inj-write-fault inj-unknown inj-mixed-entry inj-busy-exhaust inj-ra-exhaust inj-io-timeout inj-read-error inj-no-retry inj-key-miss inj-op-filter inj-recovery-loop inj-mixed-ops inj-script inj-create-fail inj-multi-link inj-multi-qp inj-qp-send batch-ops batch-fault recovery-lifecycle recovery-cycle recovery-backoff recovery-metrics partial-qp combined-fault stress-fault data-consistency network-loss network-reorder state-busy-retry state-health lb-rr-qp lb-rr-endpoint lb-least-loaded ll-qp3 ll-fault ll-scale8 ll-concurrent4 lb-failover-recover spec-qp-width spec-queue-depth spec-inflight scale-8-endpoint scale-16-channel scale-16-qp scale-8-fault sop-demo sop-disconnect sop-npu"
 if [ -n "${ONLY}" ]; then
     FILTERED=""
     for tag in $(echo "${ONLY}" | tr ',' ' '); do
@@ -2998,6 +3002,310 @@ CONF
     check_ge "get 全命中（>= 3）" 3 "$(cnt lb-least-loaded 'key code (0)' log/request/get_*.log)"
 }
 
+scenario_ll_qp3() {
+    echo "===== 场景 ll-qp3：LEAST_LOADED 多 QP 并发分发（qp_num=3, numjobs=3）====="
+    # 1 端点 qp_num=3，LL 策略，3 worker 并发 + 80ms 延迟 + attempt 200ms
+    # 3 worker 同时提交 → ch0/ch1/ch2 各接 1 个（inflight=1）→ 验证 LL 分发到非首通道
+    cat > conf/kv_client_agent_ll_qp3.conf <<'CONF'
+client.client_id=testtool-agent-ll-qp3
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19501
+transport.qp_num=3
+transport.connection.selection_policy=least_loaded
+transport.retry.attempt_timeout_ms=200
+# ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+transport.retry.busy_retry_count=2
+transport.retry.failover_retry_count=2
+transport.connection.max_error_count=1
+transport.fake_backend.latency_us=80000
+transport.fake_backend.complete_immediately=false
+transport.fake_fault.inject_op=all
+transport.fake_fault.inject_count=-1
+transport.fake_fault.create_failure_skip=0
+transport.fake_fault.create_failure_count=0
+transport.fake_fault.send_failure=off
+transport.fake_fault.send_failure_count=-1
+CONF
+    # 12 put + 6 get = 18 操作，3 worker 各 6 步
+    {
+        for i in $(seq 1 12); do
+            printf "put tenant %016d 0 512 ll qp3 key %02d\n" $((5555555555555555 + i - 1)) $i
+        done
+        echo "sleep 1"
+        for i in $(seq 1 6); do
+            printf "get tenant %016d 0 512\n" $((5555555555555555 + i - 1))
+        done
+    } > input/agent_input_ll_qp3.txt
+    # 3 worker 并发（与 QP 数匹配，形成 inflight 差异）
+    cat > conf/test_config_ll_qp3.conf <<'CONF'
+testmode = 2
+runtime = 0
+loop = 1
+perf = off
+onlyconnect = off
+autodisconnect = 0
+startcoreid = 0
+numjobs = 3
+buffersize = 1048576
+buffercount = 256
+buffertype = cpu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+CONF
+    run_tool ll-qp3 test_config_ll_qp3.conf kv_client_agent_ll_qp3.conf agent_input_ll_qp3.txt
+    local out="${RUNDIR}/ll-qp3.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # LEAST_LOADED 生效
+    check_ge "LEAST_LOADED 策略生效" 18 "$(cnt ll-qp3 'policy=LEAST_LOADED' "${out}")"
+    # 3 QP 建立
+    check_eq "3 QP 建立" 1 "$(cnt ll-qp3 'AddGroup OK endpoint=127.0.0.1 qp_num=3' "${out}")"
+    # 并发分发：多通道使用（80ms 延迟 + 3 worker → 至少 2 通道被选中）
+    local ch0 ch1 ch2
+    ch0=$(cnt ll-qp3 'policy=LEAST_LOADED ch_id=0' "${out}")
+    ch1=$(cnt ll-qp3 'policy=LEAST_LOADED ch_id=1' "${out}")
+    ch2=$(cnt ll-qp3 'policy=LEAST_LOADED ch_id=2' "${out}")
+    check_ge "ch_id=0 分发" 1 "${ch0}"
+    check_ge "ch_id=1 分发（并发溢出到非首通道）" 1 "${ch1}"
+    check_ge "ch_id=2 分发" 1 "${ch2}"
+    # put 全成功
+    check_ge "put 全成功（>= 10）" 10 "$(cnt ll-qp3 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_ge "get 命中（>= 4）" 4 "$(cnt ll-qp3 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_ll_fault() {
+    echo "===== 场景 ll-fault：LEAST_LOADED 故障后负载转移（2端点+故障+恢复再均衡）====="
+    # 2 端点 LL + write_fault 注入 1 次 → ch0 排空 → LL 只能选 ch1
+    # 恢复后 → LL 重新均衡（ch0 恢复可用）
+    cat > conf/kv_client_agent_ll_fault.conf <<'CONF'
+client.client_id=testtool-agent-ll-fault
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19601;protocol=TCP,local.comm_id=127.0.0.1,port=19602
+transport.connection.selection_policy=least_loaded
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+# ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+transport.retry.busy_retry_count=2
+transport.retry.failover_retry_count=2
+transport.retry.attempt_timeout_ms=100
+transport.connection.max_error_count=1
+transport.fake_backend.latency_us=1000
+transport.fake_backend.complete_immediately=false
+transport.fake_fault.create_failure_skip=0
+transport.fake_fault.create_failure_count=0
+transport.fake_fault.send_failure=off
+transport.fake_fault.send_failure_count=-1
+CONF
+    cat > input/agent_input_ll_fault.txt <<'INPUT'
+put tenant 1111111111111111 0 512 ll fault key one
+sleep 2
+put tenant 2222222222222222 0 512 ll fault key two
+put tenant 3333333333333333 0 512 ll fault key three
+put tenant 4444444444444444 0 512 ll fault key four
+put tenant 5555555555555555 0 512 ll fault key five
+put tenant 6666666666666666 0 512 ll fault key six
+put tenant 7777777777777777 0 512 ll fault key seven
+put tenant 8888888888888888 0 512 ll fault key eight
+sleep 1
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+get tenant 4444444444444444 0 512
+INPUT
+    run_tool ll-fault test_config_agent_verify_seq.conf kv_client_agent_ll_fault.conf agent_input_ll_fault.txt
+    local out="${RUNDIR}/ll-fault.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # LEAST_LOADED 生效
+    check_ge "LEAST_LOADED 策略生效" 6 "$(cnt ll-fault 'policy=LEAST_LOADED' "${out}")"
+    # write_fault 注入 1 次
+    check_eq "write_fault 注入 1 次" 1 "$(cnt ll-fault 'status=0x280 injected_count' "${out}")"
+    # FAILOVER（ch0 排空 → 换到 ch1）
+    check_ge "FAILOVER 排定" 1 "$(cnt ll-fault 'FAILOVER scheduled' "${out}")"
+    # put 1 失败（注入）/ put 2-8 全成功
+    check_ge "put 成功（>= 7）" 7 "$(cnt ll-fault 'key code (0)' log/request/other_*.log)"
+    # 恢复后 ch0 重新被 LL 选中
+    check_ge "ch0（group_id=0）恢复后被选中" 1 "$(cnt ll-fault 'policy=LEAST_LOADED ch_id=0 group_id=0' "${out}")"
+    check_ge "ch1（group_id=1）被选中（含 failover 路径）" 1 "$(cnt ll-fault 'group_id=1' "${out}")"
+    # get 命中
+    check_ge "get 命中（>= 2）" 2 "$(cnt ll-fault 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_ll_scale8() {
+    echo "===== 场景 ll-scale8：LEAST_LOADED 8 端点大规模并发分发====="
+    # 8 端点各 1 QP，LL 策略，4 worker 并发 + 50ms 延迟
+    # 4 worker 同时提交 → LL 选最低 inflight → 多端点分发
+    cat > conf/kv_client_agent_ll_scale8.conf <<'CONF'
+client.client_id=testtool-agent-ll-scale8
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19701;protocol=TCP,local.comm_id=127.0.0.1,port=19702;protocol=TCP,local.comm_id=127.0.0.1,port=19703;protocol=TCP,local.comm_id=127.0.0.1,port=19704;protocol=TCP,local.comm_id=127.0.0.1,port=19705;protocol=TCP,local.comm_id=127.0.0.1,port=19706;protocol=TCP,local.comm_id=127.0.0.1,port=19707;protocol=TCP,local.comm_id=127.0.0.1,port=19708
+transport.qp_num=1
+transport.connection.selection_policy=least_loaded
+transport.retry.attempt_timeout_ms=200
+# ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+transport.retry.busy_retry_count=2
+transport.retry.failover_retry_count=2
+transport.connection.max_error_count=1
+transport.fake_backend.latency_us=50000
+transport.fake_backend.complete_immediately=false
+transport.fake_fault.inject_op=all
+transport.fake_fault.inject_count=-1
+transport.fake_fault.create_failure_skip=0
+transport.fake_fault.create_failure_count=0
+transport.fake_fault.send_failure=off
+transport.fake_fault.send_failure_count=-1
+CONF
+    # 16 put + 8 get = 24 操作，4 worker 各 6 步
+    {
+        for i in $(seq 1 16); do
+            printf "put tenant %016d 0 512 ll scale8 key %02d\n" $((6666666666666666 + i - 1)) $i
+        done
+        echo "sleep 1"
+        for i in $(seq 1 8); do
+            printf "get tenant %016d 0 512\n" $((6666666666666666 + i - 1))
+        done
+    } > input/agent_input_ll_scale8.txt
+    # 自含并发 conf（不依赖其他场景生成的 conf）
+    cat > conf/test_config_ll_concurrent.conf <<'CONF'
+testmode = 2
+runtime = 0
+loop = 1
+perf = off
+onlyconnect = off
+autodisconnect = 0
+startcoreid = 0
+numjobs = 4
+buffersize = 1048576
+buffercount = 256
+buffertype = cpu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+CONF
+    run_tool ll-scale8 test_config_ll_concurrent.conf kv_client_agent_ll_scale8.conf agent_input_ll_scale8.txt
+    local out="${RUNDIR}/ll-scale8.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 8 端点建立
+    check_eq "8 端点建立" 8 "$(cnt ll-scale8 'AddGroup OK' "${out}")"
+    # LEAST_LOADED 生效
+    check_ge "LEAST_LOADED 策略生效" 24 "$(cnt ll-scale8 'policy=LEAST_LOADED' "${out}")"
+    # 多端点分发：至少 3 组被选中（4 worker × 50ms → 4 并发 → 分布到不同端点）
+    local active_groups=0
+    for gid in 0 1 2 3 4 5 6 7; do
+        local gc=$(cnt ll-scale8 "group_id=${gid}" "${out}")
+        if [ "${gc:-0}" -ge 1 ]; then active_groups=$((active_groups + 1)); fi
+    done
+    check_ge "活跃端点数（>= 3）" 3 "${active_groups}"
+    # put 全成功
+    check_ge "put 全成功（>= 12）" 12 "$(cnt ll-scale8 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_ge "get 命中（>= 5）" 5 "$(cnt ll-scale8 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_ll_concurrent4() {
+    echo "===== 场景 ll-concurrent4：LEAST_LOADED 高并发 inflight 溢出（4QP×4worker×80ms）====="
+    # 1 端点 qp_num=4，LL，4 worker 并发 + 80ms 延迟 + attempt 200ms
+    # 4 worker 同时提交 → 4 QP 各接 1 → 后续请求等待 QP 释放
+    # 验证 inflight 溢出导致选择非首通道（LL 的核心价值）
+    cat > conf/kv_client_agent_ll_conc4.conf <<'CONF'
+client.client_id=testtool-agent-ll-conc4
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19801
+transport.qp_num=4
+transport.connection.selection_policy=least_loaded
+transport.retry.attempt_timeout_ms=200
+# ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+transport.retry.busy_retry_count=2
+transport.retry.failover_retry_count=2
+transport.connection.max_error_count=1
+transport.fake_backend.latency_us=80000
+transport.fake_backend.complete_immediately=false
+transport.fake_fault.inject_op=all
+transport.fake_fault.inject_count=-1
+transport.fake_fault.create_failure_skip=0
+transport.fake_fault.create_failure_count=0
+transport.fake_fault.send_failure=off
+transport.fake_fault.send_failure_count=-1
+CONF
+    # 16 put（4 worker × 4 each） + 8 get = 24 操作
+    {
+        for i in $(seq 1 16); do
+            printf "put tenant %016d 0 512 ll conc4 key %02d\n" $((7777777777777777 + i - 1)) $i
+        done
+        echo "sleep 1"
+        for i in $(seq 1 8); do
+            printf "get tenant %016d 0 512\n" $((7777777777777777 + i - 1))
+        done
+    } > input/agent_input_ll_conc4.txt
+    run_tool ll-concurrent4 test_config_ll_concurrent.conf kv_client_agent_ll_conc4.conf agent_input_ll_conc4.txt
+    local out="${RUNDIR}/ll-concurrent4.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # LEAST_LOADED 生效
+    check_ge "LEAST_LOADED 策略生效" 16 "$(cnt ll-concurrent4 'policy=LEAST_LOADED' "${out}")"
+    # 4 QP 建立
+    check_eq "4 QP 建立" 1 "$(cnt ll-concurrent4 'AddGroup OK endpoint=127.0.0.1 qp_num=4' "${out}")"
+    # 高并发 inflight 溢出：至少 3 通道被选中（4 worker 同时提交 → 4 QP 各接 1）
+    local ch0 ch1 ch2 ch3
+    ch0=$(cnt ll-concurrent4 'policy=LEAST_LOADED ch_id=0' "${out}")
+    ch1=$(cnt ll-concurrent4 'policy=LEAST_LOADED ch_id=1' "${out}")
+    ch2=$(cnt ll-concurrent4 'policy=LEAST_LOADED ch_id=2' "${out}")
+    ch3=$(cnt ll-concurrent4 'policy=LEAST_LOADED ch_id=3' "${out}")
+    check_ge "ch_id=0 分发" 1 "${ch0}"
+    check_ge "ch_id=1 分发（inflight 溢出）" 1 "${ch1}"
+    check_ge "ch_id=2 分发（inflight 溢出）" 1 "${ch2}"
+    check_ge "ch_id=3 分发（inflight 溢出）" 1 "${ch3}"
+    # put 全成功
+    check_ge "put 全成功（>= 12）" 12 "$(cnt ll-concurrent4 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_ge "get 命中（>= 5）" 5 "$(cnt ll-concurrent4 'key code (0)' log/request/get_*.log)"
+}
+
 scenario_lb_failover_recover() {
     echo "===== 场景 lb-failover-recover：故障后负载均衡恢复（单通道故障→恢复→均衡恢复）====="
     # 2 端点 ROUND_ROBIN + write_fault 注入 1 次（ch0 排空）→ 后续请求全走 ch1
@@ -3743,6 +4051,10 @@ for tag in ${FILTERED}; do
         lb-rr-qp) scenario_lb_rr_qp ;;
         lb-rr-endpoint) scenario_lb_rr_endpoint ;;
         lb-least-loaded) scenario_lb_least_loaded ;;
+        ll-qp3) scenario_ll_qp3 ;;
+        ll-fault) scenario_ll_fault ;;
+        ll-scale8) scenario_ll_scale8 ;;
+        ll-concurrent4) scenario_ll_concurrent4 ;;
         lb-failover-recover) scenario_lb_failover_recover ;;
         spec-qp-width) scenario_spec_qp_width ;;
         spec-queue-depth) scenario_spec_queue_depth ;;
