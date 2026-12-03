@@ -125,12 +125,12 @@ if [ ! -f ../build-kv/src/libkv_client.so ]; then
     exit 1
 fi
 if [ "$(nproc)" -lt 4 ]; then
-    echo "[FAIL] 核数不足：E/F/G/S1 场景 conf 使用 numjobs=4，要求 nproc >= 4（当前 $(nproc)）"
+    echo "[FAIL] 核数不足：fake-lateio/fake-lateio-drain/fake-lateio-window/sop-demo 场景 conf 使用 numjobs=4，要求 nproc >= 4（当前 $(nproc)）"
     exit 1
 fi
-# H 场景前置：FAKE provider 须已编入注入能力（TakeInjectBudget 为注入路径专属符号）
+# 注入场景前置：FAKE provider 须已编入注入能力（TakeInjectBudget 为注入路径专属符号）
 case " ${FILTERED} " in
-    *" H"*)
+    *" inj-"*|*" scale-8-fault"*)
         if ! nm -D ../build-kv/src/libkv_transport.so 2>/dev/null | grep TakeInjectBudget > /dev/null; then
             echo "[FAIL] libkv_transport.so 的 FAKE provider 未编入注入能力——"
             echo "       请重编 kv client（FAKE provider 缺省编入，注入旋钮随 FAKE 编译）"
