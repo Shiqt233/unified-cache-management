@@ -320,6 +320,7 @@ scenario_fake_path() {
     # 配置：存储根目录指向 /proc（不可写）——put 写必失败（后端报内部错→按链路故障换链），
     # get 读必未命中（业务错不重试），exist 查未写 key（正常未命中不进分类器）
     cat > conf/kv_client_agent_fault_path.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_path.conf <<'EOF'
 client.client_id=testtool-agent-fault-path
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -331,6 +332,20 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 # fault：存储根目录指向 /proc（create_directories 必抛异常）
 transport.fake_backend.path=/proc
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     # 输入：双 put 并发（第二个吃迟到响应防线）+ get + exist 未写 key
     cat > input/agent_input_fault_path.txt <<'EOF'
@@ -360,6 +375,7 @@ scenario_fake_latency() {
     echo "===== 场景 fake-latency：latency 3s（attempt 超时→FAILOVER 耗尽→整组恢复）====="
     # 配置：每请求固定延迟 3 秒（> attemptTimeoutMs 100ms）
     cat > conf/kv_client_agent_fault_latency.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_latency.conf <<'EOF'
 client.client_id=testtool-agent-fault-latency
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -370,6 +386,19 @@ transport.provider_type=FAKE
 transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_backend.latency_us=3000000
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_latency.txt <<'EOF'
 put tenant 1111111111111111 0 512 latency fault put
@@ -389,6 +418,7 @@ scenario_fake_node() {
     echo "===== 场景 fake-node：asu_ids=1,2 多节点（换链范围=单 ASU 通道池 对照）====="
     # 配置：2 个 ASU 节点各 3s 延迟——验证换链只在单节点通道池内找，不跨节点
     cat > conf/kv_client_agent_fault_failover.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_failover.conf <<'EOF'
 client.client_id=testtool-agent-fault-failover
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -400,6 +430,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 asu_info.2=protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.fake_backend.latency_us=3000000
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_failover.txt <<'EOF'
 put tenant 1111111111111111 0 512 failover fault put
@@ -419,6 +462,7 @@ scenario_fake_endpoint() {
     echo "===== 场景 fake-endpoint：单 ASU 双端点（FAILOVER 真实换链 + 双组恢复）====="
     # 配置：1 个 ASU 用分号挂 2 个端点（2 组各 1 通道）+ 3s 延迟——换链有真实目标
     cat > conf/kv_client_agent_fault_multichannel.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_multichannel.conf <<'EOF'
 client.client_id=testtool-agent-fault-multichannel
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -429,6 +473,19 @@ transport.provider_type=FAKE
 transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.fake_backend.latency_us=3000000
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_failover.txt <<'EOF'
 put tenant 1111111111111111 0 512 failover fault put
@@ -449,6 +506,7 @@ scenario_fake_threshold() {
     echo "===== 场景 fake-threshold：path=/proc + max_error_count=3（健康阈值累积）====="
     # 配置：不可写路径 + 失败阈值 3——error_count 1/2 时通道保持 ACTIVE，第 3 次才排空
     cat > conf/kv_client_agent_fault_threshold.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_threshold.conf <<'EOF'
 client.client_id=testtool-agent-fault-threshold
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -460,6 +518,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_backend.path=/proc
 transport.max_error_count=3
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_threshold.txt <<'EOF'
 put tenant 1111111111111111 0 512 threshold fault put 1
@@ -482,6 +553,7 @@ scenario_fake_lateio() {
     # 配置：后端 2 worker + 60ms 延迟，4 并发 put——前 2 个 60ms 完成（成功），
     # 后 2 个排队到 120ms（> 100ms attempt 超时判死，但后端仍完成写入）；阈值 16 不排空
     cat > conf/kv_client_agent_lateio.conf <<'EOF'
+    cat > conf/kv_client_agent_lateio.conf <<'EOF'
 client.client_id=testtool-agent-lateio
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -494,6 +566,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_backend.latency_us=60000
 transport.fake_backend.worker_threads=2
 transport.max_error_count=16
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_lateio.txt <<'EOF'
 put tenant 1111111111111111 0 512 lateio seed one
@@ -525,6 +609,7 @@ scenario_fake_lateio_drain() {
     echo "===== 场景 fake-lateio-drain：排队致迟到 + 默认阈值排空（重建后迟到写仍可读）====="
     # 配置：同 E 但无 max_error_count（缺省 1）——判死即排空并整组恢复
     cat > conf/kv_client_agent_lateio_drain.conf <<'EOF'
+    cat > conf/kv_client_agent_lateio_drain.conf <<'EOF'
 client.client_id=testtool-agent-lateio-drain
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -536,6 +621,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_backend.latency_us=60000
 transport.fake_backend.worker_threads=2
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_lateio.txt <<'EOF'
 put tenant 1111111111111111 0 512 lateio seed one
@@ -568,6 +666,7 @@ scenario_fake_lateio_window() {
     echo "===== 场景 fake-lateio-window：窗口期新请求（CONNECTION_ERROR 未发送 + 重建后恢复）====="
     # 配置：同 F；输入加"窗口期探针 get"——排空到重建的 ~120ms 窗口里发新请求
     cat > conf/kv_client_agent_lateio_drain.conf <<'EOF'
+    cat > conf/kv_client_agent_lateio_drain.conf <<'EOF'
 client.client_id=testtool-agent-lateio-drain
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -579,6 +678,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_backend.latency_us=60000
 transport.fake_backend.worker_threads=2
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_window.txt <<'EOF'
 put tenant 1111111111111111 0 512 window seed one
@@ -623,6 +735,7 @@ scenario_inj_busy() {
     echo "===== 场景 inj-busy：fake_fault BUSY 注入（原链指数退避重试自愈）====="
     # 配置：前 2 个 store 请求注入 BUSY(0x731)，之后恢复正常
     cat > conf/kv_client_agent_fault_busy.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_busy.conf <<'EOF'
 client.client_id=testtool-agent-fault-busy
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -635,6 +748,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.cqe_status=busy
 transport.fake_fault.inject_count=2
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_busy.txt <<'EOF'
 put tenant 1111111111111111 0 512 busy seed one
@@ -668,6 +793,7 @@ scenario_inj_ra() {
     echo "===== 场景 inj-ra：fake_fault entry RA 注入（无退避换链，不记账）====="
     # 配置：前 1 个 store 请求的 entry 注入 retry_advised(0x1)；双端点供换链
     cat > conf/kv_client_agent_fault_ra.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_ra.conf <<'EOF'
 client.client_id=testtool-agent-fault-ra
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -680,6 +806,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.entry_codes=retry_advised
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_ra.txt <<'EOF'
 put tenant 1111111111111111 0 512 ra seed one
@@ -712,6 +850,7 @@ scenario_inj_write_fault() {
     echo "===== 场景 inj-write-fault：fake_fault write_fault 注入（排空换链自愈+整组恢复）====="
     # 配置：前 1 个 store 请求注入 write_fault(0x280)；双端点供换链
     cat > conf/kv_client_agent_fault_link.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_link.conf <<'EOF'
 client.client_id=testtool-agent-fault-link
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -724,6 +863,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_link.txt <<'EOF'
 put tenant 1111111111111111 0 512 link seed one
@@ -759,6 +910,7 @@ scenario_inj_unknown() {
     echo "===== 场景 inj-unknown：fake_fault 未知码注入（fallback 兜底）====="
     # 配置：前 1 个 store 请求注入 0x999（协议表外码）——分类器走 fallback 兜底
     cat > conf/kv_client_agent_fault_unknown.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_unknown.conf <<'EOF'
 client.client_id=testtool-agent-fault-unknown
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -771,6 +923,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.cqe_status=0x999
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_unknown.txt <<'EOF'
 put tenant 1111111111111111 0 512 unknown seed one
@@ -801,6 +965,7 @@ scenario_inj_mixed_entry() {
     echo "===== 场景 inj-mixed-entry：fake_fault entry 混合多码注入 ====="
     # 配置：前 1 个 store 请求（batch 2 entries）entry 码轮转 [not_found(0x3), RA(0x1)]
     cat > conf/kv_client_agent_fault_mixed.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_mixed.conf <<'EOF'
 client.client_id=testtool-agent-fault-mixed
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -813,6 +978,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.entry_codes=not_found,retry_advised
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_mixed.txt <<'EOF'
 put batch ns=tenant
@@ -840,6 +1017,7 @@ scenario_inj_busy_exhaust() {
     echo "===== 场景 inj-busy-exhaust：fake_fault BUSY 重试耗尽（原始码失败，零排空）====="
     # 配置：store 全部请求注入 BUSY——重试上限后以 BUSY 原始码失败，通道不排空
     cat > conf/kv_client_agent_fault_busy_exhaust.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_busy_exhaust.conf <<'EOF'
 client.client_id=testtool-agent-fault-busy-exhaust
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -852,6 +1030,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.cqe_status=busy
 transport.fake_fault.inject_count=10
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_busy_exhaust.txt <<'EOF'
 put tenant 1111111111111111 0 512 busyex seed one
@@ -882,6 +1072,7 @@ scenario_inj_ra_exhaust() {
     echo "===== 场景 inj-ra-exhaust：fake_fault RA 耗尽（单通道，零记账）====="
     # 配置：store 全部请求 entry 注入 RA（单通道）——换链无路，以 RA 码失败
     cat > conf/kv_client_agent_fault_ra_exhaust.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_ra_exhaust.conf <<'EOF'
 client.client_id=testtool-agent-fault-ra-exhaust
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -893,6 +1084,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.entry_codes=retry_advised
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_ra_exhaust.txt <<'EOF'
 put tenant 1111111111111111 0 512 raex seed one
@@ -924,6 +1128,7 @@ scenario_inj_io_timeout() {
     echo "===== 场景 inj-io-timeout：fake_fault 显式 io_timeout（真响应路径分类，对照场景 B）====="
     # 配置：前 1 个 store 请求注入 io_timeout(0x716)——后端真回超时码（B 是客户端等不及）
     cat > conf/kv_client_agent_fault_io_timeout.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_io_timeout.conf <<'EOF'
 client.client_id=testtool-agent-fault-io-timeout
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -936,6 +1141,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.cqe_status=io_timeout
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_io_timeout.txt <<'EOF'
 put tenant 1111111111111111 0 512 iotmo seed one
@@ -968,6 +1185,7 @@ scenario_inj_read_error() {
     echo "===== 场景 inj-read-error：fake_fault read_error 读路径恢复（load 注入）====="
     # 配置：前 1 个 load 请求注入 read_error(0x281)——put 不受影响，get 换链重读
     cat > conf/kv_client_agent_fault_read_error.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_read_error.conf <<'EOF'
 client.client_id=testtool-agent-fault-read-error
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -980,6 +1198,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.cqe_status=read_error
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=load
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_read_error.txt <<'EOF'
 put tenant 1111111111111111 0 512 rderr seed one
@@ -1011,6 +1241,7 @@ scenario_inj_no_retry() {
     echo "===== 场景 inj-no-retry：fake_fault no_retry_advised（APPLICATION 不重试）====="
     # 配置：前 1 个 store 请求 entry 注入 no_retry_advised(0x2)——直接失败返回
     cat > conf/kv_client_agent_fault_no_retry.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_no_retry.conf <<'EOF'
 client.client_id=testtool-agent-fault-no-retry
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1023,6 +1254,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.entry_codes=no_retry_advised
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_no_retry.txt <<'EOF'
 put tenant 1111111111111111 0 512 noret seed one
@@ -1053,6 +1296,7 @@ scenario_inj_key_miss() {
     echo "===== 场景 inj-key-miss：fake_fault 子批 key_not_exist（APPLICATION 直接返回）====="
     # 配置：前 1 个 load 请求注入 key_not_exist(0x701)（整批未命中的服务端应答形态）
     cat > conf/kv_client_agent_fault_cqe_kne.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_cqe_kne.conf <<'EOF'
 client.client_id=testtool-agent-fault-cqe-kne
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1065,6 +1309,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.cqe_status=key_not_exist
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=load
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_cqe_kne.txt <<'EOF'
 put tenant 1111111111111111 0 512 cqkne seed one
@@ -1096,6 +1352,7 @@ scenario_inj_op_filter() {
     echo "===== 场景 inj-op-filter：fake_fault inject_op 过滤 + delete 通路自愈 ====="
     # 配置：仅 delete 族注入 BUSY 一次——put/get/exist 不受影响，delete 退避重试后自愈
     cat > conf/kv_client_agent_fault_op_filter.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_op_filter.conf <<'EOF'
 client.client_id=testtool-agent-fault-op-filter
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1108,6 +1365,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.cqe_status=busy
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=delete
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_op_filter.txt <<'EOF'
 put tenant 1111111111111111 0 512 opflt seed one
@@ -1149,6 +1418,7 @@ scenario_inj_recovery_loop() {
     echo "===== 场景 inj-recovery-loop：持续故障下的后台恢复循环（多轮）====="
     # 配置：store 全部注入 write_fault——每个 put 都触发一轮排空/重建
     cat > conf/kv_client_agent_fault_recovery_loop.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_recovery_loop.conf <<'EOF'
 client.client_id=testtool-agent-fault-recovery-loop
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1160,6 +1430,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_recovery_loop.txt <<'EOF'
 put tenant 1111111111111111 0 512 recov seed one
@@ -1204,6 +1487,7 @@ scenario_inj_mixed_ops() {
     echo "===== 场景 inj-mixed-ops：混合操作负载自愈（store+load 注入）====="
     # 配置：前 2 个 store/load 请求注入 BUSY——四操作混合负载，put 吃满预算后自愈
     cat > conf/kv_client_agent_fault_mixed_ops.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_mixed_ops.conf <<'EOF'
 client.client_id=testtool-agent-fault-mixed-ops
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1216,6 +1500,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.cqe_status=busy
 transport.fake_fault.inject_count=2
 transport.fake_fault.inject_op=store,load
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_mixed_ops.txt <<'EOF'
 put tenant 1111111111111111 0 512 mixop seed one
@@ -1258,6 +1554,7 @@ scenario_inj_script() {
     # 配置：按请求序列注入 busy / RA / write_fault / ok（仅 store 族）——
     # 一个 put 任务连吃三种故障后失败，下一个 put 恢复正常
     cat > conf/kv_client_agent_fault_script.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_script.conf <<'EOF'
 client.client_id=testtool-agent-fault-script
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1269,6 +1566,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.fake_fault.script=busy,ra,write_fault,ok
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_script.txt <<'EOF'
 put tenant 1111111111111111 0 512 script seed one
@@ -1300,6 +1610,7 @@ scenario_inj_create_fail() {
     echo "===== 场景 inj-create-fail：恢复建链失败退避重试（整轮失败→backoff×2→下轮重建）====="
     # 配置：put 注一次 write_fault 触发恢复；跳过启动建链后恢复重建整轮 3 次建链失败
     cat > conf/kv_client_agent_fault_create_failure.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_create_failure.conf <<'EOF'
 client.client_id=testtool-agent-fault-create-failure
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1314,6 +1625,16 @@ transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
 transport.fake_fault.create_failure_skip=1
 transport.fake_fault.create_failure_count=3
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_create_failure.txt <<'EOF'
 put tenant 1111111111111111 0 512 cfail seed one
@@ -1340,6 +1661,7 @@ scenario_inj_multi_link() {
     # 配置：4 端点（4 组）全注 write_fault + failover_retry_count=3——
     # 单 put 任务依次在 4 条链路上尝试，全部故障后预算耗尽失败
     cat > conf/kv_client_agent_fault_multi_link.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_multi_link.conf <<'EOF'
 client.client_id=testtool-agent-fault-multi-link
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1352,6 +1674,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_op=store
 transport.retry.failover_retry_count=3
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_multi_link.txt <<'EOF'
 put tenant 1111111111111111 0 512 multilink seed one
@@ -1386,6 +1720,7 @@ scenario_inj_multi_qp() {
     echo "===== 场景 inj-multi-qp：单组多 QP（qp_num=3 组内换链自愈）====="
     # 配置：1 端点 qp_num=3（一组 3 通道）+ 一次性 write_fault——ch0 排空后组内换链
     cat > conf/kv_client_agent_fault_multi_qp.conf <<'EOF'
+    cat > conf/kv_client_agent_fault_multi_qp.conf <<'EOF'
 client.client_id=testtool-agent-fault-multi-qp
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1399,6 +1734,18 @@ transport.qp_num=3
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     cat > input/agent_input_fault_multi_qp.txt <<'EOF'
 put tenant 1111111111111111 0 512 multiqp seed one
@@ -1473,6 +1820,7 @@ scenario_batch_ops() {
     #   exist batch（多 key 查询）/ delete batch（多 key 删除）
     # 与其他场景的单 key 格式形成 batch vs 非 batch 的正交验证。
     cat > conf/kv_client_agent_batch.conf <<'CONF'
+    cat > conf/kv_client_agent_batch.conf <<'CONF'
 client.client_id=testtool-agent-batch
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1482,6 +1830,20 @@ transport.asu_ids=1
 transport.provider_type=FAKE
 transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_batch.txt <<'INPUT'
 put batch ns=tenant
@@ -1523,6 +1885,7 @@ scenario_batch_fault() {
     # → 重试成功（预算耗尽）→ 3 entry 全部写入。
     # 验证 batch 路径的 entry 级错误处理与多 entry 批的自愈。
     cat > conf/kv_client_agent_batch_fault.conf <<'CONF'
+    cat > conf/kv_client_agent_batch_fault.conf <<'CONF'
 client.client_id=testtool-agent-batch-fault
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1535,6 +1898,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.entry_codes=retry_advised
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_batch_fault.txt <<'INPUT'
 put batch ns=tenant
@@ -1574,6 +1949,7 @@ scenario_recovery_lifecycle() {
     #   恢复：put k3 ok→成功；get 验证数据
     # 时间指标：recovery window OPEN→rebuilt 耗时
     cat > conf/kv_client_agent_fault_r1.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_r1.conf <<'CONF'
 client.client_id=testtool-agent-fault-r1
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1585,6 +1961,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.fake_fault.script=write_fault,ok,write_fault,write_fault,ok
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_r1.txt <<'INPUT'
 get tenant 1111111111111111 0 512
@@ -1646,6 +2035,7 @@ scenario_recovery_cycle() {
     #   put k5 失败 → sleep → put k6 成功
     # 验证：3 轮排空/重建循环，每轮状态独立重置
     cat > conf/kv_client_agent_fault_r2.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_r2.conf <<'CONF'
 client.client_id=testtool-agent-fault-r2
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1657,6 +2047,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.fake_fault.script=write_fault,write_fault,ok
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_r2.txt <<'INPUT'
 put tenant 1111111111111111 0 512 fault cycle put one
@@ -1707,6 +2110,7 @@ scenario_recovery_backoff() {
     # create_failure_skip=1 / count=3：首次重建的内部重试全部失败→退避翻倍
     # 到 200ms → 下一轮重建成功（预算耗尽）
     cat > conf/kv_client_agent_fault_r3.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_r3.conf <<'CONF'
 client.client_id=testtool-agent-fault-r3
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1720,6 +2124,17 @@ transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=1
 transport.fake_fault.create_failure_skip=1
 transport.fake_fault.create_failure_count=3
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_r3.txt <<'INPUT'
 put tenant 1111111111111111 0 512 fault backoff put one
@@ -1753,6 +2168,7 @@ scenario_recovery_metrics() {
     # 混合负载（put 失败 + put 成功 + get）→ 检查 Scheduler metrics total 行：
     #   error rate > 0（故障发生）、ops >= 已知请求数、notfound 反映 get 未命中
     cat > conf/kv_client_agent_fault_r4.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_r4.conf <<'CONF'
 client.client_id=testtool-agent-fault-r4
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1764,6 +2180,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.fake_fault.script=write_fault,write_fault,ok
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_r4.txt <<'INPUT'
 put tenant 1111111111111111 0 512 fault metrics put one
@@ -1811,6 +2240,7 @@ scenario_partial_qp() {
     # qp_num=3 + inject_count=2：前 2 个匹配请求（put 初次+重试）注入故障，
     # 第 3 个匹配请求走健康 QP → put 换链自愈。验证部分降级不影响整体可用。
     cat > conf/kv_client_agent_fault_p1.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_p1.conf <<'CONF'
 client.client_id=testtool-agent-fault-p1
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1824,6 +2254,18 @@ transport.qp_num=3
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=2
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_p1.txt <<'INPUT'
 put tenant 1111111111111111 0 512 partial qp seed one
@@ -1866,6 +2308,7 @@ scenario_combined_fault() {
     # script=busy,write_fault,ok：同一 put 经历 BUSY（原链退避）→
     # write_fault（排空换链）→ ok（健康 QP 成功）。多故障类型组合。
     cat > conf/kv_client_agent_fault_p2.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_p2.conf <<'CONF'
 client.client_id=testtool-agent-fault-p2
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1878,6 +2321,19 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.qp_num=3
 transport.fake_fault.script=busy,write_fault,ok
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_p2.txt <<'INPUT'
 put tenant 1111111111111111 0 512 combined fault seed one
@@ -1921,6 +2377,7 @@ scenario_stress_fault() {
     # 并发提交，前 2 个匹配请求注入故障（可能分布在两个 worker），
     # 后续 put 不再注入 → 服务自愈。验证压力下故障恢复。
     cat > conf/kv_client_agent_fault_l1.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_l1.conf <<'CONF'
 client.client_id=testtool-agent-fault-l1
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1933,6 +2390,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=2
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_l1.txt <<'INPUT'
 put tenant 1111111111111111 0 512 load fault seed one
@@ -1980,6 +2449,7 @@ scenario_data_consistency() {
     #   store 文件数 = 2（仅成功的 k1+k3）
     #   get k1 命中且值含种子串 / get k2 未命中 / get k3 命中且值含种子串
     cat > conf/kv_client_agent_fault_v1.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_v1.conf <<'CONF'
 client.client_id=testtool-agent-fault-v1
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -1992,6 +2462,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=2
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_v1.txt <<'INPUT'
 put tenant 1111111111111111 0 512 consist write alpha
@@ -2045,6 +2527,7 @@ scenario_network_loss() {
     # → attempt 超时裁决 → 合成 CQE_IO_TIMEOUT → FAILOVER → 重试也超时 → 任务失败
     # 模拟网络分区/丢包（请求发出但无响应）。
     cat > conf/kv_client_agent_fault_n1.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_n1.conf <<'CONF'
 client.client_id=testtool-agent-fault-n1
 wait_timeout_ms=3000
 client.use_batch_io_for_single_key=true
@@ -2055,6 +2538,19 @@ transport.provider_type=FAKE
 transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_backend.latency_us=200000
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_n1.txt <<'INPUT'
 put tenant 1111111111111111 0 512 packet loss seed one
@@ -2088,6 +2584,7 @@ scenario_network_reorder() {
     # 部分立即成功 → 响应完成顺序 ≠ 提交顺序（自然乱序）。
     # 验证 CID 匹配正确：所有请求返回正确结果。
     cat > conf/kv_client_agent_fault_n2.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_n2.conf <<'CONF'
 client.client_id=testtool-agent-fault-n2
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2100,6 +2597,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_n2.txt <<'INPUT'
 put tenant 1111111111111111 0 512 reorder test alpha
@@ -2144,6 +2653,7 @@ scenario_state_busy_retry() {
     #   busy_retries=2 backoff_ms=2（翻倍）
     #   busy_retries=3 → 预算耗尽以原始码失败
     cat > conf/kv_client_agent_fault_i1.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_i1.conf <<'CONF'
 client.client_id=testtool-agent-fault-i1
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2156,6 +2666,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.cqe_status=busy
 transport.fake_fault.inject_count=3
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_i1.txt <<'INPUT'
 put tenant 1111111111111111 0 512 busy state seed one
@@ -2199,6 +2721,7 @@ scenario_state_health() {
     # 注入 write_fault×2（单通道阈值 1）→ 第 1 次即排空 → 重建（error_count 清零）
     # 验证 error_count 状态转换：1→排空→重建后 1（新对象）
     cat > conf/kv_client_agent_fault_i2.conf <<'CONF'
+    cat > conf/kv_client_agent_fault_i2.conf <<'CONF'
 client.client_id=testtool-agent-fault-i2
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2211,6 +2734,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_fault_i2.txt <<'INPUT'
 put tenant 1111111111111111 0 512 health state seed one
@@ -2256,6 +2791,7 @@ scenario_lb_rr_qp() {
     # 1 端点 3 QP，顺序 6 put → RoundRobin 轮询 ch_id 0,1,2,0,1,2
     # 每个 QP 被选中 2 次（均衡分发验证）
     cat > conf/kv_client_agent_lb_rr.conf <<'CONF'
+    cat > conf/kv_client_agent_lb_rr.conf <<'CONF'
 client.client_id=testtool-agent-lb-rr
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2267,6 +2803,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.qp_num=3
 transport.connection.selection_policy=round_robin
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_lb_rr.txt <<'INPUT'
 put tenant 1111111111111111 0 512 lb rr key one
@@ -2306,6 +2855,7 @@ scenario_lb_rr_endpoint() {
     # 2 端点（2 组），顺序 6 put → RoundRobin 在两组间轮询
     # 每组接收 ~3 请求
     cat > conf/kv_client_agent_lb_rr2.conf <<'CONF'
+    cat > conf/kv_client_agent_lb_rr2.conf <<'CONF'
 client.client_id=testtool-agent-lb-rr2
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2316,6 +2866,19 @@ transport.provider_type=FAKE
 transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.connection.selection_policy=round_robin
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_lb_rr2.txt <<'INPUT'
 put tenant 1111111111111111 0 512 lb rr2 key one
@@ -2351,6 +2914,7 @@ scenario_lb_least_loaded() {
     # 2 端点，LEAST_LOADED 策略，并发请求（numjobs=2）
     # LEAST_LOADED 选 inflight 最低的通道——并发下请求应向低负载通道倾斜
     cat > conf/kv_client_agent_lb_ll.conf <<'CONF'
+    cat > conf/kv_client_agent_lb_ll.conf <<'CONF'
 client.client_id=testtool-agent-lb-ll
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2362,6 +2926,18 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.connection.selection_policy=least_loaded
 transport.fake_backend.latency_us=50000
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_lb_ll.txt <<'INPUT'
 put tenant 1111111111111111 0 512 lb ll key one
@@ -2427,6 +3003,7 @@ scenario_lb_failover_recover() {
     # 2 端点 ROUND_ROBIN + write_fault 注入 1 次（ch0 排空）→ 后续请求全走 ch1
     # 恢复后（ch0 重建）→ 请求重新均衡到 ch0 和 ch1
     cat > conf/kv_client_agent_lb_failover.conf <<'CONF'
+    cat > conf/kv_client_agent_lb_failover.conf <<'CONF'
 client.client_id=testtool-agent-lb-failover
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2440,6 +3017,17 @@ transport.connection.selection_policy=round_robin
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=1
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_lb_failover.txt <<'INPUT'
 put tenant 1111111111111111 0 512 lb failover key one
@@ -2480,6 +3068,7 @@ scenario_spec_qp_width() {
     # 1 端点 qp_num=4，8 顺序 put → RoundRobin 轮询 ch0-ch3 各 2 次
     # 对比 LB1（qp_num=3 → 3 通道各 3 次）：更多 QP → 更宽分布
     cat > conf/kv_client_agent_csr_qp4.conf <<'CONF'
+    cat > conf/kv_client_agent_csr_qp4.conf <<'CONF'
 client.client_id=testtool-agent-csr-qp4
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2491,6 +3080,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 transport.qp_num=4
 transport.connection.selection_policy=round_robin
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_csr_qp4.txt <<'INPUT'
 put tenant 1111111111111111 0 512 csr qp4 key one
@@ -2535,6 +3137,7 @@ scenario_spec_queue_depth() {
     # 4 worker 同时提交 → 队列满 → 超出部分排队等待（不失败）
     # 或第 4+ 任务短暂 RESOURCE_BUSY 后重试成功
     cat > conf/kv_client_agent_csr_queue.conf <<'CONF'
+    cat > conf/kv_client_agent_csr_queue.conf <<'CONF'
 client.client_id=testtool-agent-csr-queue
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2547,6 +3150,18 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.co
 transport.connection.selection_policy=least_loaded
 transport.max_inflight_tasks=2
 transport.fake_backend.latency_us=10000
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_csr_queue.txt <<'INPUT'
 put tenant 1111111111111111 0 512 csr queue key one
@@ -2610,6 +3225,7 @@ scenario_spec_inflight() {
     # 并发期间 SelectConnection 日志的 inflight 字段应呈现 > 0 的值
     # （证明 inflight 追踪正确，负载信息可用于选路决策）
     cat > conf/kv_client_agent_csr_inflight.conf <<'CONF'
+    cat > conf/kv_client_agent_csr_inflight.conf <<'CONF'
 client.client_id=testtool-agent-csr-inflight
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2621,6 +3237,18 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
 transport.connection.selection_policy=round_robin
 transport.fake_backend.latency_us=50000
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     cat > input/agent_input_csr_inflight.txt <<'INPUT'
 put tenant 1111111111111111 0 512 csr inflight key one
@@ -2668,6 +3296,7 @@ scenario_scale_8_endpoint() {
     # 8 端点（8 组）各 1 QP → 8 通道。ROUND_ROBIN 8 轮分发。
     # 24 操作（16 put + 8 get）→ 每组 ~3 次。
     cat > conf/kv_client_agent_scale8.conf <<'CONF'
+    cat > conf/kv_client_agent_scale8.conf <<'CONF'
 client.client_id=testtool-agent-scale8
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2679,6 +3308,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002;protocol=TCP,local.comm_id=127.0.0.1,port=19003;protocol=TCP,local.comm_id=127.0.0.1,port=19004;protocol=TCP,local.comm_id=127.0.0.1,port=19005;protocol=TCP,local.comm_id=127.0.0.1,port=19006;protocol=TCP,local.comm_id=127.0.0.1,port=19007;protocol=TCP,local.comm_id=127.0.0.1,port=19008
 transport.qp_num=1
 transport.connection.selection_policy=round_robin
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     # 生成 16 put + 8 get 输入
     {
@@ -2717,6 +3359,7 @@ scenario_scale_16_channel() {
     # 4 端点各 qp_num=4 → 4 组 × 4 通道 = 16 通道。
     # ROUND_ROBIN 在全局通道缓存轮询。48 操作（32 put + 16 get）。
     cat > conf/kv_client_agent_scale16.conf <<'CONF'
+    cat > conf/kv_client_agent_scale16.conf <<'CONF'
 client.client_id=testtool-agent-scale16
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2728,6 +3371,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19101;protocol=TCP,local.comm_id=127.0.0.1,port=19102;protocol=TCP,local.comm_id=127.0.0.1,port=19103;protocol=TCP,local.comm_id=127.0.0.1,port=19104
 transport.qp_num=4
 transport.connection.selection_policy=round_robin
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     # 生成 32 put + 16 get 输入
     {
@@ -2766,6 +3422,7 @@ scenario_scale_16_qp() {
     # 单端点 qp_num=16 → 1 组 16 通道。
     # ROUND_ROBIN 组内轮询 16 ch。32 put + 16 get = 48 操作。
     cat > conf/kv_client_agent_scale_qp16.conf <<'CONF'
+    cat > conf/kv_client_agent_scale_qp16.conf <<'CONF'
 client.client_id=testtool-agent-scale-qp16
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2777,6 +3434,19 @@ transport.device_id=0
 asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19201
 transport.qp_num=16
 transport.connection.selection_policy=round_robin
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     # 生成 32 put + 16 get 输入
     {
@@ -2810,6 +3480,7 @@ scenario_scale_8_fault() {
     # 8 端点各 1 QP。前 2 个匹配请求注入 write_fault → 2 通道排空
     # → FAILOVER 到剩余 6 通道 → 恢复后 8 通道均衡。
     cat > conf/kv_client_agent_scale_fault.conf <<'CONF'
+    cat > conf/kv_client_agent_scale_fault.conf <<'CONF'
 client.client_id=testtool-agent-scale-fault
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2824,6 +3495,17 @@ transport.connection.selection_policy=round_robin
 transport.fake_fault.cqe_status=write_fault
 transport.fake_fault.inject_count=2
 transport.fake_fault.inject_op=store
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 CONF
     # 16 put：前 2 个触发故障，后续全走健康通道
     {
@@ -2862,6 +3544,7 @@ scenario_sop_demo() {
     # 配置：基于交付的 conf/demo_cpuio_kv_client.conf 唯一改动 provider_type CPU→FAKE；
     # test 侧与输入直接用交付的 demo_cpuio_test_config.conf / input/demo_input.txt
     cat > conf/kv_client_agent_demo_fake.conf <<'EOF'
+    cat > conf/kv_client_agent_demo_fake.conf <<'EOF'
 client.client_id=testtool-agent-demo-fake
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
@@ -2890,6 +3573,20 @@ transport.roce_retry_cnt=7
 transport.roce_rnr_retry=7
 transport.roce_min_rnr_timer=12
 transport.roce_qp_rd_atom=16
+    # ---- 显式配置默认值（后续默认变更将在此显式暴露差异）----
+    transport.retry.busy_retry_count=2
+    transport.retry.failover_retry_count=2
+    transport.retry.attempt_timeout_ms=100
+    transport.connection.max_error_count=1
+    transport.connection.selection_policy=round_robin
+    transport.fake_backend.latency_us=1000
+    transport.fake_backend.complete_immediately=false
+    transport.fake_fault.inject_op=all
+    transport.fake_fault.inject_count=-1
+    transport.fake_fault.create_failure_skip=0
+    transport.fake_fault.create_failure_count=0
+    transport.fake_fault.send_failure=off
+    transport.fake_fault.send_failure_count=-1
 EOF
     run_tool sop-demo demo_cpuio_test_config.conf kv_client_agent_demo_fake.conf demo_input.txt
     local out="${RUNDIR}/sop-demo.log"
