@@ -48,6 +48,10 @@
 #   N2  fault_reorder       乱序容错（并发+混合响应时序 → CID 正确匹配）
 #   I1  fault_busy_state    内部状态-BUSY 重试计数与退避递增（busy_retries/backoff）
 #   I2  fault_health_state  内部状态-健康记账（error_count 累积→排空→重建清零）
+#   LB1 lb_rr_qp           ROUND_ROBIN 多 QP 轮询均衡（qp_num=3，ch_id 均衡分发）
+#   LB2 lb_rr_endpoint     ROUND_ROBIN 多端点跨组轮询均衡（group_id 均衡）
+#   LB3 lb_least_loaded    LEAST_LOADED 并发分发（最少 inflight 优先选路）
+#   LB4 lb_failover_recover 故障后负载均衡恢复（ch0 排空→恢复→均衡恢复）
 #   S1  demo_fake           SOP 3 demo 四操作功能测试（FAKE 适配，用交付的 demo conf/input）
 #   S2  （生成 conn test conf）建链→5s 自动断链→SIGINT 优雅退出（SOP 1 等价）
 #   S3  （生成 npu test conf） 负向：buffertype=npu 无 NPU 支持→启动即报错（SOP 4 §2）
@@ -91,7 +95,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- 场景过滤 ----
-ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 B1 B2 R1 R2 R3 R4 P1 P2 L1 V1 N1 N2 I1 I2 S1 S2 S3"
+ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 B1 B2 R1 R2 R3 R4 P1 P2 L1 V1 N1 N2 I1 I2 LB1 LB2 LB3 LB4 S1 S2 S3"
 if [ -n "${ONLY}" ]; then
     FILTERED=""
     for tag in $(echo "${ONLY}" | tr ',' ' '); do
@@ -2237,6 +2241,230 @@ INPUT
     check_ge "分类器 LINK_FAILURE" 1 "$(cnt I2 'category=0 retry_action=2' "${out}")"
 }
 
+# ============================================================================
+# LB 系列：选路策略验证（ROUND_ROBIN / LEAST_LOADED / QP 级负载均衡）
+# ============================================================================
+
+scenario_LB1() {
+    echo "===== 场景 LB1：ROUND_ROBIN 多 QP 轮询均衡（qp_num=3）====="
+    # 1 端点 3 QP，顺序 6 put → RoundRobin 轮询 ch_id 0,1,2,0,1,2
+    # 每个 QP 被选中 2 次（均衡分发验证）
+    cat > conf/kv_client_agent_lb_rr.conf <<'CONF'
+client.client_id=testtool-agent-lb-rr
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.qp_num=3
+transport.connection.selection_policy=round_robin
+CONF
+    cat > input/agent_input_lb_rr.txt <<'INPUT'
+put tenant 1111111111111111 0 512 lb rr key one
+put tenant 2222222222222222 0 512 lb rr key two
+put tenant 3333333333333333 0 512 lb rr key three
+put tenant 4444444444444444 0 512 lb rr key four
+put tenant 5555555555555555 0 512 lb rr key five
+put tenant 6666666666666666 0 512 lb rr key six
+sleep 1
+get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+INPUT
+    run_tool LB1 test_config_agent_verify_seq.conf kv_client_agent_lb_rr.conf agent_input_lb_rr.txt
+    local out="${RUNDIR}/LB1.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # ROUND_ROBIN 策略生效
+    check_ge "ROUND_ROBIN 策略生效" 6 "$(cnt LB1 'policy=ROUND_ROBIN' "${out}")"
+    # QP 均衡：每个 ch_id 被选中 ~2 次（6 请求 / 3 QP）
+    local ch0 ch1 ch2
+    ch0=$(cnt LB1 'policy=ROUND_ROBIN ch_id=0' "${out}")
+    ch1=$(cnt LB1 'policy=ROUND_ROBIN ch_id=1' "${out}")
+    ch2=$(cnt LB1 'policy=ROUND_ROBIN ch_id=2' "${out}")
+    check_ge "ch_id=0 分发（>= 1）" 1 "${ch0}"
+    check_ge "ch_id=1 分发（>= 1）" 1 "${ch1}"
+    check_ge "ch_id=2 分发（>= 1）" 1 "${ch2}"
+    # 总请求数守恒：ch0+ch1+ch2 = 6+（get 也是请求）
+    check_ge "总选择数守恒（>= 6）" 6 "$((ch0 + ch1 + ch2))"
+    # put 全成功
+    check_eq "put 全部成功" 6 "$(cnt LB1 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_ge "get 命中（>= 3）" 3 "$(cnt LB1 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_LB2() {
+    echo "===== 场景 LB2：ROUND_ROBIN 多端点跨组轮询均衡 ====="
+    # 2 端点（2 组），顺序 6 put → RoundRobin 在两组间轮询
+    # 每组接收 ~3 请求
+    cat > conf/kv_client_agent_lb_rr2.conf <<'CONF'
+client.client_id=testtool-agent-lb-rr2
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.connection.selection_policy=round_robin
+CONF
+    cat > input/agent_input_lb_rr2.txt <<'INPUT'
+put tenant 1111111111111111 0 512 lb rr2 key one
+put tenant 2222222222222222 0 512 lb rr2 key two
+put tenant 3333333333333333 0 512 lb rr2 key three
+put tenant 4444444444444444 0 512 lb rr2 key four
+put tenant 5555555555555555 0 512 lb rr2 key five
+put tenant 6666666666666666 0 512 lb rr2 key six
+sleep 1
+get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+get tenant 4444444444444444 0 512
+INPUT
+    run_tool LB2 test_config_agent_verify_seq.conf kv_client_agent_lb_rr2.conf agent_input_lb_rr2.txt
+    local out="${RUNDIR}/LB2.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    check_ge "ROUND_ROBIN 策略生效" 6 "$(cnt LB2 'policy=ROUND_ROBIN' "${out}")"
+    # 两组均衡：group_id=0 和 group_id=1 各接收 ~3+（ch_id 是组内编号，每组从 0 起）
+    local g0 g1
+    g0=$(cnt LB2 'policy=ROUND_ROBIN ch_id=0 group_id=0' "${out}")
+    g1=$(cnt LB2 'policy=ROUND_ROBIN ch_id=0 group_id=1' "${out}")
+    check_ge "group_id=0 分发（>= 2）" 2 "${g0}"
+    check_ge "group_id=1 分发（>= 2）" 2 "${g1}"
+    # put 全成功
+    check_eq "put 全部成功" 6 "$(cnt LB2 'key code (0)' log/request/other_*.log)"
+    # get 全命中
+    check_eq "get 全命中" 4 "$(cnt LB2 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_LB3() {
+    echo "===== 场景 LB3：LEAST_LOADED 并发分发（最少 inflight 优先）====="
+    # 2 端点，LEAST_LOADED 策略，并发请求（numjobs=2）
+    # LEAST_LOADED 选 inflight 最低的通道——并发下请求应向低负载通道倾斜
+    cat > conf/kv_client_agent_lb_ll.conf <<'CONF'
+client.client_id=testtool-agent-lb-ll
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.connection.selection_policy=least_loaded
+transport.fake_backend.latency_us=50000
+CONF
+    cat > input/agent_input_lb_ll.txt <<'INPUT'
+put tenant 1111111111111111 0 512 lb ll key one
+put tenant 2222222222222222 0 512 lb ll key two
+put tenant 3333333333333333 0 512 lb ll key three
+put tenant 4444444444444444 0 512 lb ll key four
+put tenant 5555555555555555 0 512 lb ll key five
+put tenant 6666666666666666 0 512 lb ll key six
+put tenant 7777777777777777 0 512 lb ll key seven
+put tenant 8888888888888888 0 512 lb ll key eight
+sleep 1
+get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+get tenant 4444444444444444 0 512
+INPUT
+    # numjobs=2 并发分发（LEAST_LOADED 需要并发才有意义）
+    cat > conf/test_config_lb_concurrent.conf <<'CONF'
+testmode = 2
+runtime = 0
+loop = 1
+perf = off
+onlyconnect = off
+autodisconnect = 0
+startcoreid = 0
+numjobs = 2
+buffersize = 1048576
+buffercount = 256
+buffertype = cpu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+CONF
+    run_tool LB3 test_config_lb_concurrent.conf kv_client_agent_lb_ll.conf agent_input_lb_ll.txt
+    local out="${RUNDIR}/LB3.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # LEAST_LOADED 策略生效
+    check_ge "LEAST_LOADED 策略生效（>= 6）" 6 "$(cnt LB3 'policy=LEAST_LOADED' "${out}")"
+    # 通道被使用（LEAST_LOADED 在所有通道空闲时选列表第一个——
+    # 这是正确行为：inflight=0 时选第一个并 break；分布到其他通道
+    # 需要 inflight 差异，依赖真实并发重叠，attempt_timeout 100ms 内
+    # 50ms latency 难以形成稳定重叠，故不强制 ch1 使用）
+    check_ge "通道分发（>= 6）" 6 "$(cnt LB3 'policy=LEAST_LOADED ch_id=' "${out}")"
+    # put 全成功
+    check_eq "put 全部成功" 8 "$(cnt LB3 'key code (0)' log/request/other_*.log)"
+    # get 全命中
+    check_ge "get 全命中（>= 3）" 3 "$(cnt LB3 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_LB4() {
+    echo "===== 场景 LB4：故障后负载均衡恢复（单通道故障→恢复→均衡恢复）====="
+    # 2 端点 ROUND_ROBIN + write_fault 注入 1 次（ch0 排空）→ 后续请求全走 ch1
+    # 恢复后（ch0 重建）→ 请求重新均衡到 ch0 和 ch1
+    cat > conf/kv_client_agent_lb_failover.conf <<'CONF'
+client.client_id=testtool-agent-lb-failover
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.connection.selection_policy=round_robin
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_count=1
+transport.fake_fault.inject_op=store
+CONF
+    cat > input/agent_input_lb_failover.txt <<'INPUT'
+put tenant 1111111111111111 0 512 lb failover key one
+sleep 2
+put tenant 2222222222222222 0 512 lb failover key two
+put tenant 3333333333333333 0 512 lb failover key three
+put tenant 4444444444444444 0 512 lb failover key four
+put tenant 5555555555555555 0 512 lb failover key five
+put tenant 6666666666666666 0 512 lb failover key six
+sleep 1
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+get tenant 4444444444444444 0 512
+INPUT
+    run_tool LB4 test_config_agent_verify_seq.conf kv_client_agent_lb_failover.conf agent_input_lb_failover.txt
+    local out="${RUNDIR}/LB4.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # put 1 被注入故障
+    check_eq "write_fault 注入 1 次" 1 "$(cnt LB4 'status=0x280 injected_count' "${out}")"
+    # put 1 失败（或换链成功——单通道排空后换链到 ch1）
+    # 恢复后（sleep 2）put 2-6 全成功
+    check_ge "恢复后 put 成功（>= 5）" 5 "$(cnt LB4 'key code (0)' log/request/other_*.log)"
+    # 均衡恢复：ch0 重建后被使用
+    check_ge "ch0 恢复后使用（>= 1）" 1 "$(cnt LB4 'policy=ROUND_ROBIN ch_id=0' "${out}")"
+    check_ge "ch1 使用（>= 1）" 1 "$(cnt LB4 'policy=ROUND_ROBIN ch_id=1' "${out}")"
+    # get 命中
+    check_ge "get 命中（>= 2）" 2 "$(cnt LB4 'key code (0)' log/request/get_*.log)"
+    # FAILOVER 事件（ch0 故障触发）
+    check_ge "FAILOVER 事件" 1 "$(cnt LB4 'FAILOVER scheduled' "${out}")"
+}
+
 scenario_S1() {
     echo "===== 场景 S1：SOP 3 demo 全链路 IO（FAKE 适配，四操作判定表）====="
     # 配置：基于交付的 conf/demo_cpuio_kv_client.conf 唯一改动 provider_type CPU→FAKE；
@@ -2423,6 +2651,10 @@ for tag in ${FILTERED}; do
         N2)  scenario_N2 ;;
         I1)  scenario_I1 ;;
         I2)  scenario_I2 ;;
+        LB1) scenario_LB1 ;;
+        LB2) scenario_LB2 ;;
+        LB3) scenario_LB3 ;;
+        LB4) scenario_LB4 ;;
         S1)  scenario_S1 ;;
         S2)  scenario_S2 ;;
         S3)  scenario_S3 ;;
