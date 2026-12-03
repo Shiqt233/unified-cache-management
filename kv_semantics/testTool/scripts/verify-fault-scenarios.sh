@@ -55,6 +55,10 @@
 #   CSR1 csr_qp_width       QP 数量对均衡宽度影响（qp_num=4 宽分布，对比 LB1 的 3 QP）
 #   CSR2 csr_queue_depth    maxInflightTasks 队列深度限流（浅队列+并发不失败）
 #   CSR3 csr_inflight       inflight 动态追踪（并发期间计数 > 0 证明负载信息可用）
+#   SCALE1 scale_8ep         8 端点 × 1 QP（8 通道跨组轮询，24 操作）
+#   SCALE2 scale_4ep4qp      4 端点 × 4 QP（16 通道混合拓扑，48 操作）
+#   SCALE3 scale_1ep16qp     1 端点 × 16 QP（单组超宽，48 操作）
+#   SCALE4 scale_8ep_fault   8 端点大规模故障恢复（2 端点故障→6 接管→全恢复）
 #   S1  demo_fake           SOP 3 demo 四操作功能测试（FAKE 适配，用交付的 demo conf/input）
 #   S2  （生成 conn test conf）建链→5s 自动断链→SIGINT 优雅退出（SOP 1 等价）
 #   S3  （生成 npu test conf） 负向：buffertype=npu 无 NPU 支持→启动即报错（SOP 4 §2）
@@ -98,7 +102,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- 场景过滤 ----
-ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 B1 B2 R1 R2 R3 R4 P1 P2 L1 V1 N1 N2 I1 I2 LB1 LB2 LB3 LB4 CSR1 CSR2 CSR3 S1 S2 S3"
+ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 B1 B2 R1 R2 R3 R4 P1 P2 L1 V1 N1 N2 I1 I2 LB1 LB2 LB3 LB4 CSR1 CSR2 CSR3 SCALE1 SCALE2 SCALE3 SCALE4 S1 S2 S3"
 if [ -n "${ONLY}" ]; then
     FILTERED=""
     for tag in $(echo "${ONLY}" | tr ',' ' '); do
@@ -2656,6 +2660,204 @@ INPUT
     check_ge "group_id=1 分发" 1 "${g1}"
 }
 
+# ============================================================================
+# SCALE 系列：大规模端点 × QP 拓扑负载均衡（8-16 通道）
+# ============================================================================
+
+scenario_SCALE1() {
+    echo "===== 场景 SCALE1：8 端点 × 1 QP（8 通道跨组轮询）====="
+    # 8 端点（8 组）各 1 QP → 8 通道。ROUND_ROBIN 8 轮分发。
+    # 24 操作（16 put + 8 get）→ 每组 ~3 次。
+    cat > conf/kv_client_agent_scale8.conf <<'CONF'
+client.client_id=testtool-agent-scale8
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002;protocol=TCP,local.comm_id=127.0.0.1,port=19003;protocol=TCP,local.comm_id=127.0.0.1,port=19004;protocol=TCP,local.comm_id=127.0.0.1,port=19005;protocol=TCP,local.comm_id=127.0.0.1,port=19006;protocol=TCP,local.comm_id=127.0.0.1,port=19007;protocol=TCP,local.comm_id=127.0.0.1,port=19008
+transport.qp_num=1
+transport.connection.selection_policy=round_robin
+CONF
+    # 生成 16 put + 8 get 输入
+    {
+        for i in $(seq 1 16); do
+            printf "put tenant %016d 0 512 scale8 key %02d\n" $((1111111111111111 + i - 1)) $i
+        done
+        echo "sleep 1"
+        for i in $(seq 1 8); do
+            printf "get tenant %016d 0 512\n" $((1111111111111111 + i - 1))
+        done
+    } > input/agent_input_scale8.txt
+    run_tool SCALE1 test_config_agent_verify_seq.conf kv_client_agent_scale8.conf agent_input_scale8.txt
+    local out="${RUNDIR}/SCALE1.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 8 组建立
+    check_eq "8 端点建立" 8 "$(cnt SCALE1 'AddGroup OK' "${out}")"
+    # ROUND_ROBIN 生效
+    check_ge "ROUND_ROBIN 策略" 24 "$(cnt SCALE1 'policy=ROUND_ROBIN' "${out}")"
+    # 每组均分发（24 操作 / 8 组 = 3 each，下界 2 允许偏移）
+    local g_total=0
+    for gid in 0 1 2 3 4 5 6 7; do
+        local gcount=$(cnt SCALE1 "group_id=${gid}" "${out}")
+        check_ge "group_id=${gid} 分发（>= 2）" 2 "${gcount}"
+        g_total=$((g_total + gcount))
+    done
+    # 总数守恒（>= 24）
+    check_ge "总选择数（>= 24）" 24 "${g_total}"
+    # put 全成功
+    check_eq "put 16 全成功" 16 "$(cnt SCALE1 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_eq "get 8 全命中" 8 "$(cnt SCALE1 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_SCALE2() {
+    echo "===== 场景 SCALE2：4 端点 × 4 QP（16 通道混合拓扑）====="
+    # 4 端点各 qp_num=4 → 4 组 × 4 通道 = 16 通道。
+    # ROUND_ROBIN 在全局通道缓存轮询。48 操作（32 put + 16 get）。
+    cat > conf/kv_client_agent_scale16.conf <<'CONF'
+client.client_id=testtool-agent-scale16
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19101;protocol=TCP,local.comm_id=127.0.0.1,port=19102;protocol=TCP,local.comm_id=127.0.0.1,port=19103;protocol=TCP,local.comm_id=127.0.0.1,port=19104
+transport.qp_num=4
+transport.connection.selection_policy=round_robin
+CONF
+    # 生成 32 put + 16 get 输入
+    {
+        for i in $(seq 1 32); do
+            printf "put tenant %016d 0 512 scale16 key %02d\n" $((2222222222222222 + i - 1)) $i
+        done
+        echo "sleep 1"
+        for i in $(seq 1 16); do
+            printf "get tenant %016d 0 512\n" $((2222222222222222 + i - 1))
+        done
+    } > input/agent_input_scale16.txt
+    run_tool SCALE2 test_config_agent_verify_seq.conf kv_client_agent_scale16.conf agent_input_scale16.txt
+    local out="${RUNDIR}/SCALE2.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 4 组各 4 QP 建立
+    check_eq "4 端点建立" 4 "$(cnt SCALE2 'AddGroup OK' "${out}")"
+    check_eq "4 端点各 4 QP（AddGroup OK）" 4 "$(cnt SCALE2 'AddGroup OK endpoint=127.0.0.1 qp_num=4' "${out}")"
+    # ROUND_ROBIN 生效
+    check_ge "ROUND_ROBIN 策略" 32 "$(cnt SCALE2 'policy=ROUND_ROBIN' "${out}")"
+    # 4 组均有分发（48 操作 / 4 组 = 12 each，下界 8）
+    for gid in 0 1 2 3; do
+        check_ge "group_id=${gid} 分发（>= 8）" 8 "$(cnt SCALE2 "group_id=${gid}" "${out}")"
+    done
+    # 组内 QP 分发（ch_id 0-3 在各 group 出现）
+    for ch in 0 1 2 3; do
+        check_ge "ch_id=${ch} 分发（>= 8）" 8 "$(cnt SCALE2 "ch_id=${ch} " "${out}")"
+    done
+    # put 全成功
+    check_eq "put 32 全成功" 32 "$(cnt SCALE2 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_eq "get 16 全命中" 16 "$(cnt SCALE2 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_SCALE3() {
+    echo "===== 场景 SCALE3：1 端点 × 16 QP（单组超宽）====="
+    # 单端点 qp_num=16 → 1 组 16 通道。
+    # ROUND_ROBIN 组内轮询 16 ch。32 put + 16 get = 48 操作。
+    cat > conf/kv_client_agent_scale_qp16.conf <<'CONF'
+client.client_id=testtool-agent-scale-qp16
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19201
+transport.qp_num=16
+transport.connection.selection_policy=round_robin
+CONF
+    # 生成 32 put + 16 get 输入
+    {
+        for i in $(seq 1 32); do
+            printf "put tenant %016d 0 512 scaleqp16 key %02d\n" $((3333333333333333 + i - 1)) $i
+        done
+        echo "sleep 1"
+        for i in $(seq 1 16); do
+            printf "get tenant %016d 0 512\n" $((3333333333333333 + i - 1))
+        done
+    } > input/agent_input_scale_qp16.txt
+    run_tool SCALE3 test_config_agent_verify_seq.conf kv_client_agent_scale_qp16.conf agent_input_scale_qp16.txt
+    local out="${RUNDIR}/SCALE3.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 16 QP 建立
+    check_eq "16 QP 建立（AddGroup OK）" 1 "$(cnt SCALE3 'AddGroup OK endpoint=127.0.0.1 qp_num=16' "${out}")"
+    # ROUND_ROBIN 生效
+    check_ge "ROUND_ROBIN 策略" 32 "$(cnt SCALE3 'policy=ROUND_ROBIN' "${out}")"
+    # 16 个 ch_id 均有分发（48 / 16 = 3 each，下界 2）
+    for ch in $(seq 0 15); do
+        check_ge "ch_id=${ch} 分发（>= 2）" 2 "$(cnt SCALE3 "ch_id=${ch} " "${out}")"
+    done
+    # put 全成功
+    check_eq "put 32 全成功" 32 "$(cnt SCALE3 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_eq "get 16 全命中" 16 "$(cnt SCALE3 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_SCALE4() {
+    echo "===== 场景 SCALE4：8 端点大规模故障恢复（2 端点故障→6 端点接管→全恢复）====="
+    # 8 端点各 1 QP。前 2 个匹配请求注入 write_fault → 2 通道排空
+    # → FAILOVER 到剩余 6 通道 → 恢复后 8 通道均衡。
+    cat > conf/kv_client_agent_scale_fault.conf <<'CONF'
+client.client_id=testtool-agent-scale-fault
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19301;protocol=TCP,local.comm_id=127.0.0.1,port=19302;protocol=TCP,local.comm_id=127.0.0.1,port=19303;protocol=TCP,local.comm_id=127.0.0.1,port=19304;protocol=TCP,local.comm_id=127.0.0.1,port=19305;protocol=TCP,local.comm_id=127.0.0.1,port=19306;protocol=TCP,local.comm_id=127.0.0.1,port=19307;protocol=TCP,local.comm_id=127.0.0.1,port=19308
+transport.qp_num=1
+transport.connection.selection_policy=round_robin
+transport.fake_fault.cqe_status=write_fault
+transport.fake_fault.inject_count=2
+transport.fake_fault.inject_op=store
+CONF
+    # 16 put：前 2 个触发故障，后续全走健康通道
+    {
+        for i in $(seq 1 16); do
+            printf "put tenant %016d 0 512 scale fault key %02d\n" $((4444444444444444 + i - 1)) $i
+        done
+        echo "sleep 2"
+        for i in $(seq 1 8); do
+            printf "get tenant %016d 0 512\n" $((4444444444444444 + i - 1))
+        done
+    } > input/agent_input_scale_fault.txt
+    run_tool SCALE4 test_config_agent_verify_seq.conf kv_client_agent_scale_fault.conf agent_input_scale_fault.txt
+    local out="${RUNDIR}/SCALE4.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 8 端点建立
+    check_eq "8 端点建立" 8 "$(cnt SCALE4 'AddGroup OK' "${out}")"
+    # 故障注入 2 次
+    check_eq "write_fault 注入 2 次" 2 "$(cnt SCALE4 'status=0x280 injected_count' "${out}")"
+    # FAILOVER 排定
+    check_ge "FAILOVER 排定" 1 "$(cnt SCALE4 'FAILOVER scheduled' "${out}")"
+    # put 全部最终成功（故障换链自愈）
+    check_eq "put 16 全成功（大规模自愈）" 16 "$(cnt SCALE4 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_eq "get 8 全命中" 8 "$(cnt SCALE4 'key code (0)' log/request/get_*.log)"
+    # 恢复后多通道使用（>= 4 组）
+    local active_groups=0
+    for gid in 0 1 2 3 4 5 6 7; do
+        local gc=$(cnt SCALE4 "group_id=${gid}" "${out}")
+        if [ "${gc:-0}" -ge 1 ]; then active_groups=$((active_groups + 1)); fi
+    done
+    check_ge "活跃通道组（>= 4）" 4 "${active_groups}"
+}
+
 scenario_S1() {
     echo "===== 场景 S1：SOP 3 demo 全链路 IO（FAKE 适配，四操作判定表）====="
     # 配置：基于交付的 conf/demo_cpuio_kv_client.conf 唯一改动 provider_type CPU→FAKE；
@@ -2849,6 +3051,10 @@ for tag in ${FILTERED}; do
         CSR1) scenario_CSR1 ;;
         CSR2) scenario_CSR2 ;;
         CSR3) scenario_CSR3 ;;
+        SCALE1) scenario_SCALE1 ;;
+        SCALE2) scenario_SCALE2 ;;
+        SCALE3) scenario_SCALE3 ;;
+        SCALE4) scenario_SCALE4 ;;
         S1)  scenario_S1 ;;
         S2)  scenario_S2 ;;
         S3)  scenario_S3 ;;
