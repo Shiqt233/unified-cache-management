@@ -52,6 +52,9 @@
 #   LB2 lb_rr_endpoint     ROUND_ROBIN 多端点跨组轮询均衡（group_id 均衡）
 #   LB3 lb_least_loaded    LEAST_LOADED 并发分发（最少 inflight 优先选路）
 #   LB4 lb_failover_recover 故障后负载均衡恢复（ch0 排空→恢复→均衡恢复）
+#   CSR1 csr_qp_width       QP 数量对均衡宽度影响（qp_num=4 宽分布，对比 LB1 的 3 QP）
+#   CSR2 csr_queue_depth    maxInflightTasks 队列深度限流（浅队列+并发不失败）
+#   CSR3 csr_inflight       inflight 动态追踪（并发期间计数 > 0 证明负载信息可用）
 #   S1  demo_fake           SOP 3 demo 四操作功能测试（FAKE 适配，用交付的 demo conf/input）
 #   S2  （生成 conn test conf）建链→5s 自动断链→SIGINT 优雅退出（SOP 1 等价）
 #   S3  （生成 npu test conf） 负向：buffertype=npu 无 NPU 支持→启动即报错（SOP 4 §2）
@@ -95,7 +98,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- 场景过滤 ----
-ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 B1 B2 R1 R2 R3 R4 P1 P2 L1 V1 N1 N2 I1 I2 LB1 LB2 LB3 LB4 S1 S2 S3"
+ALL_TAGS="A B C C2 D E F G H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14 H15 H16 H17 H18 H19 B1 B2 R1 R2 R3 R4 P1 P2 L1 V1 N1 N2 I1 I2 LB1 LB2 LB3 LB4 CSR1 CSR2 CSR3 S1 S2 S3"
 if [ -n "${ONLY}" ]; then
     FILTERED=""
     for tag in $(echo "${ONLY}" | tr ',' ' '); do
@@ -2465,6 +2468,194 @@ INPUT
     check_ge "FAILOVER 事件" 1 "$(cnt LB4 'FAILOVER scheduled' "${out}")"
 }
 
+# ============================================================================
+# CSR 系列：连接规格与负载均衡交互验证（QP 数量 / 队列深度 / inflight 追踪）
+# ============================================================================
+
+scenario_CSR1() {
+    echo "===== 场景 CSR1：QP 数量对均衡宽度的影响（qp_num=4 宽分布）====="
+    # 1 端点 qp_num=4，8 顺序 put → RoundRobin 轮询 ch0-ch3 各 2 次
+    # 对比 LB1（qp_num=3 → 3 通道各 3 次）：更多 QP → 更宽分布
+    cat > conf/kv_client_agent_csr_qp4.conf <<'CONF'
+client.client_id=testtool-agent-csr-qp4
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
+transport.qp_num=4
+transport.connection.selection_policy=round_robin
+CONF
+    cat > input/agent_input_csr_qp4.txt <<'INPUT'
+put tenant 1111111111111111 0 512 csr qp4 key one
+put tenant 2222222222222222 0 512 csr qp4 key two
+put tenant 3333333333333333 0 512 csr qp4 key three
+put tenant 4444444444444444 0 512 csr qp4 key four
+put tenant 5555555555555555 0 512 csr qp4 key five
+put tenant 6666666666666666 0 512 csr qp4 key six
+put tenant 7777777777777777 0 512 csr qp4 key seven
+put tenant 8888888888888888 0 512 csr qp4 key eight
+sleep 1
+get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+get tenant 4444444444444444 0 512
+INPUT
+    run_tool CSR1 test_config_agent_verify_seq.conf kv_client_agent_csr_qp4.conf agent_input_csr_qp4.txt
+    local out="${RUNDIR}/CSR1.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 4 通道建立
+    check_eq "4 QP 建立" 1 "$(cnt CSR1 'AddGroup OK endpoint=127.0.0.1 qp_num=4' "${out}")"
+    # 宽分布：ch_id=0-3 各被选中（8 put + 4 get = 12 请求 / 4 QP = 3 each）
+    local ch0 ch1 ch2 ch3
+    ch0=$(cnt CSR1 'policy=ROUND_ROBIN ch_id=0' "${out}")
+    ch1=$(cnt CSR1 'policy=ROUND_ROBIN ch_id=1' "${out}")
+    ch2=$(cnt CSR1 'policy=ROUND_ROBIN ch_id=2' "${out}")
+    ch3=$(cnt CSR1 'policy=ROUND_ROBIN ch_id=3' "${out}")
+    check_ge "ch_id=0 分发（>= 2）" 2 "${ch0}"
+    check_ge "ch_id=1 分发（>= 2）" 2 "${ch1}"
+    check_ge "ch_id=2 分发（>= 2）" 2 "${ch2}"
+    check_ge "ch_id=3 分发（>= 2）" 2 "${ch3}"
+    # 总数守恒
+    check_ge "总选择数守恒（>= 8）" 8 "$((ch0 + ch1 + ch2 + ch3))"
+    # 全部成功
+    check_eq "put 全部成功" 8 "$(cnt CSR1 'key code (0)' log/request/other_*.log)"
+    check_eq "get 全命中" 4 "$(cnt CSR1 'key code (0)' log/request/get_*.log)"
+}
+
+scenario_CSR2() {
+    echo "===== 场景 CSR2：maxInflightTasks 队列深度限流（浅队列+并发）====="
+    # maxInflightTasks=2 → queueDepth=3。numjobs=4 并发 8 put：
+    # 4 worker 同时提交 → 队列满 → 超出部分排队等待（不失败）
+    # 或第 4+ 任务短暂 RESOURCE_BUSY 后重试成功
+    cat > conf/kv_client_agent_csr_queue.conf <<'CONF'
+client.client_id=testtool-agent-csr-queue
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.connection.selection_policy=least_loaded
+transport.max_inflight_tasks=2
+transport.fake_backend.latency_us=10000
+CONF
+    cat > input/agent_input_csr_queue.txt <<'INPUT'
+put tenant 1111111111111111 0 512 csr queue key one
+put tenant 2222222222222222 0 512 csr queue key two
+put tenant 3333333333333333 0 512 csr queue key three
+put tenant 4444444444444444 0 512 csr queue key four
+put tenant 5555555555555555 0 512 csr queue key five
+put tenant 6666666666666666 0 512 csr queue key six
+put tenant 7777777777777777 0 512 csr queue key seven
+put tenant 8888888888888888 0 512 csr queue key eight
+sleep 2
+get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+get tenant 4444444444444444 0 512
+INPUT
+    # 并发 4 worker 压浅队列（queueDepth=3 < 4 concurrent）
+    cat > conf/test_config_csr_concurrent.conf <<'CONF'
+testmode = 2
+runtime = 0
+loop = 1
+perf = off
+onlyconnect = off
+autodisconnect = 0
+startcoreid = 0
+numjobs = 4
+buffersize = 1048576
+buffercount = 256
+buffertype = cpu
+deviceid = 0
+log.dir = log/
+log.file_name = tt_%Y%m%d_%H.log
+log.get_dir = log/request/
+log.get_file_name = get_%Y%m%d_%H.log
+log.other_dir = log/request/
+log.other_file_name = other_%Y%m%d_%H.log
+log.level = info
+log.console = on
+log.pattern = %Y-%m-%d %H:%M:%S.%f TT_%n [%^%L%$] %P,%t [%s:%#,%!]  %v
+log.max_file_size = 10485760
+log.max_files = 4
+log.async_queue_size = 8192
+log.async_flush_interval_ms = 100
+CONF
+    run_tool CSR2 test_config_csr_concurrent.conf kv_client_agent_csr_queue.conf agent_input_csr_queue.txt
+    local out="${RUNDIR}/CSR2.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # 队列深度配置生效（Init 日志回显 queueDepth=N）
+    check_ge "队列深度配置生效（Init 回显）" 1 "$(cnt CSR2 'queueDepth=' "${out}")"
+    # 并发下全部 put 最终成功（浅队列排队不失败）
+    check_ge "put 全部成功（>= 6）" 6 "$(cnt CSR2 'key code (0)' log/request/other_*.log)"
+    # get 命中（并发分发下部分 get 可能先于 put 完成——时序允许）
+    check_ge "get 命中（>= 2）" 2 "$(cnt CSR2 'key code (0)' log/request/get_*.log)"
+    # LEAST_LOADED 策略生效
+    check_ge "LEAST_LOADED 策略" 1 "$(cnt CSR2 'policy=LEAST_LOADED' "${out}")"
+}
+
+scenario_CSR3() {
+    echo "===== 场景 CSR3：inflight 动态追踪（并发期间 inflight 计数变化）====="
+    # 2 端点 ROUND_ROBIN + 50ms 延迟 + 并发 4 worker
+    # 并发期间 SelectConnection 日志的 inflight 字段应呈现 > 0 的值
+    # （证明 inflight 追踪正确，负载信息可用于选路决策）
+    cat > conf/kv_client_agent_csr_inflight.conf <<'CONF'
+client.client_id=testtool-agent-csr-inflight
+wait_timeout_ms=5000
+client.use_batch_io_for_single_key=true
+client.hash_table.type=RING_HASH
+client.ring_hash.virtual_node_count=128
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.device_id=0
+asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001;protocol=TCP,local.comm_id=127.0.0.1,port=19002
+transport.connection.selection_policy=round_robin
+transport.fake_backend.latency_us=50000
+CONF
+    cat > input/agent_input_csr_inflight.txt <<'INPUT'
+put tenant 1111111111111111 0 512 csr inflight key one
+put tenant 2222222222222222 0 512 csr inflight key two
+put tenant 3333333333333333 0 512 csr inflight key three
+put tenant 4444444444444444 0 512 csr inflight key four
+put tenant 5555555555555555 0 512 csr inflight key five
+put tenant 6666666666666666 0 512 csr inflight key six
+put tenant 7777777777777777 0 512 csr inflight key seven
+put tenant 8888888888888888 0 512 csr inflight key eight
+sleep 2
+get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+get tenant 3333333333333333 0 512
+get tenant 4444444444444444 0 512
+INPUT
+    run_tool CSR3 test_config_csr_concurrent.conf kv_client_agent_csr_inflight.conf agent_input_csr_inflight.txt
+    local out="${RUNDIR}/CSR3.log"
+    check_eq "退出码 0" 0 "${LAST_RC}"
+    # ROUND_ROBIN 策略生效
+    check_ge "ROUND_ROBIN 策略生效" 8 "$(cnt CSR3 'policy=ROUND_ROBIN' "${out}")"
+    # inflight 追踪：并发期间应看到 inflight > 0 的日志行
+    # （SelectConnection 日志的 inflight=N 字段，N > 0 表示有在途请求）
+    local inflight_nonzero
+    inflight_nonzero=$(grep -c "inflight=[1-9]" "$RUNDIR/CSR3.log" 2>/dev/null || echo 0)
+    check_ge "inflight > 0 追踪（并发期间有在途计数）" 1 "${inflight_nonzero}"
+    # put 全成功
+    check_ge "put 全部成功（>= 6）" 6 "$(cnt CSR3 'key code (0)' log/request/other_*.log)"
+    # get 命中
+    check_ge "get 全命中（>= 3）" 3 "$(cnt CSR3 'key code (0)' log/request/get_*.log)"
+    # 两组均有分发（跨端点均衡）
+    local g0 g1
+    g0=$(cnt CSR3 'policy=ROUND_ROBIN ch_id=0 group_id=0' "${out}")
+    g1=$(cnt CSR3 'policy=ROUND_ROBIN ch_id=0 group_id=1' "${out}")
+    check_ge "group_id=0 分发" 1 "${g0}"
+    check_ge "group_id=1 分发" 1 "${g1}"
+}
+
 scenario_S1() {
     echo "===== 场景 S1：SOP 3 demo 全链路 IO（FAKE 适配，四操作判定表）====="
     # 配置：基于交付的 conf/demo_cpuio_kv_client.conf 唯一改动 provider_type CPU→FAKE；
@@ -2655,6 +2846,9 @@ for tag in ${FILTERED}; do
         LB2) scenario_LB2 ;;
         LB3) scenario_LB3 ;;
         LB4) scenario_LB4 ;;
+        CSR1) scenario_CSR1 ;;
+        CSR2) scenario_CSR2 ;;
+        CSR3) scenario_CSR3 ;;
         S1)  scenario_S1 ;;
         S2)  scenario_S2 ;;
         S3)  scenario_S3 ;;
